@@ -1,0 +1,19 @@
+import { useI18n } from "../i18n";
+import { useEffect, useRef, type ReactNode } from "react";
+import { X } from "lucide-react";
+import { Button } from "./ui/Button";
+
+export function Dialog({ title, onClose, children, wide = false }: { title: string; onClose(): void; children: ReactNode; wide?: boolean }) {
+  const { t } = useI18n();
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, []);
+  return <dialog className={wide ? "dialog wide-dialog" : "dialog"} ref={ref} aria-labelledby="dialog-title" onCancel={onClose}
+    onClick={e => { if (e.target === ref.current) { const b = e.currentTarget.getBoundingClientRect(); if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) onClose(); } }}>
+    <div className="dialog-head"><h2 id="dialog-title">{title}</h2><Button size="icon" variant="ghost" aria-label={t("关闭弹窗")} onClick={onClose}><X /></Button></div>
+    {children}
+  </dialog>;
+}

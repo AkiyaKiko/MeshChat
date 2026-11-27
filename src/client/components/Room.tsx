@@ -1,0 +1,124 @@
+import { useI18n } from "../i18n";
+import { useEffect, useRef, useState } from "react";
+import { Activity, AudioLines, Check, Copy, Crown, Headphones, HeadphoneOff, LockKeyhole, LogOut, MessageSquare, Mic, MicOff, Radio, Send, Settings2, UsersRound, Volume2 } from "lucide-react";
+import type { MeshChat, Member } from "../state/useMeshChat";
+import { Button } from "./ui/Button";
+import { Dialog } from "./Dialog";
+import type { SettingsTab } from "./Lobby";
+import { routeName, rtcStateName } from "./connectionLabels";
+
+const statusText = { idle:"已离线", connecting:"正在连接", connected:"信令已连接", reconnecting:"正在重连" } as const;
+
+function Participant({ person, app, owner, onInspect }: { person: Member; app: MeshChat; owner: boolean; onInspect(): void }) {
+  const { t } = useI18n();
+  const mine = person.participantId === app.selfId;
+  const stats = app.media.peers[person.participantId];
+  const speaking = mine ? !app.media.muted && app.media.inputLevel > .06 : stats?.speaking;
+  const muted = mine ? app.media.muted : person.muted;
+  return <button className={"member-card" + (speaking ? " speaking" : "")} onClick={onInspect} aria-label={t("成员详情 {name}", { name: person.username })}>
+    <div className="member-top"><span>{owner && <Crown aria-label={t("房主")} size={16} />}</span>{muted ? <MicOff size={16} aria-label={t("已静音")} /> : <Mic size={16} aria-label={t("麦克风已开")} />}</div>
+    <div className="member-avatar">{Array.from(person.username)[0]}</div><strong>{person.username}{mine && <small>{t("你")}</small>}</strong>
+    <span className="member-route">{mine ? t("本机") : t(routeName[stats?.route ?? "Connecting"])}</span>
+  </button>;
+}
+
+function Details({ app, person, initialVolume, onVolume }: { app: MeshChat; person: Member; initialVolume: number; onVolume(volume: number): void }) {
+  const { t } = useI18n();
+  const peer = app.media.peers[person.participantId];
+  const mine = person.participantId === app.selfId;
+  const [confirmKick, setConfirmKick] = useState(false);
+  const [volume, setVolume] = useState(initialVolume);
+  const val = (v: number | undefined, unit: string) => v === undefined ? "—" : v.toFixed(1) + " " + unit;
+  return <div className="form-stack"><p className="join-summary"><strong>{person.username}</strong>{mine ? t("本机") : t(routeName[peer?.route ?? "Connecting"])}</p>
+    {!mine && <><label className="range-row"><span><Volume2 size={16} />{t("成员音量")}<small>{Math.round(volume * 100)}%</small></span><input type="range" min="0" max="100" value={Math.round(volume * 100)} onChange={e => { const v = Number(e.target.value) / 100; setVolume(v); onVolume(v); app.mesh?.setPeerVolume(person.participantId,v); }} /></label>
+      <dl className="stat-list">{Object.entries({
+        [t("连接状态")]: t(rtcStateName[peer?.connectionState ?? "connecting"]), [t("ICE 状态")]: peer ? t(rtcStateName[peer.iceState]) : "—",
+        [t("传输协议")]: peer?.protocol ?? "—", [t("往返延迟")]: val(peer?.rttMs,"ms"),
+        [t("丢包率")]: val(peer?.lossPercent,"%"), [t("抖动")]: val(peer?.jitterMs,"ms"),
+        [t("音频码率")]: val(peer?.bitrateKbps,"kbps"), [t("可用上行")]: val(peer?.outgoingKbps,"kbps"),
+        [t("IPv4 本地候选")]: peer?.ipv4Candidates ?? "—", [t("IPv6 本地候选")]: peer?.ipv6Candidates ?? "—",
+      }).map(([k,v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
+      {app.room?.ownerId === app.selfId && <Button variant="danger" onClick={() => { if (confirmKick) void app.kick(person.participantId).catch(() => {}); else setConfirmKick(true); }}>{confirmKick ? t("确认移出此成员") : t("移出房间")}</Button>}</>}
+    {mine && <p className="form-note">{t("点击其他成员可查看两人之间实际使用的连接路径与音频质量。")}</p>}
+  </div>;
+}
+
+function Management({ app, onDone }: { app: MeshChat; onDone(): void }) {
+  const { t } = useI18n();
+  const [name, setName] = useState(app.members.find(p => p.participantId === app.selfId)?.username ?? "");
+  const [password, setPassword] = useState("");
+  const [confirmClose, setConfirmClose] = useState(false);
+  const [note, setNote] = useState("");
+  const owner = app.room?.ownerId === app.selfId;
+  return <div className="form-stack">
+    <form onSubmit={async e => { e.preventDefault(); try { await app.rename(name.trim()); onDone(); } catch { /* shown in dialog */ } }}><label>{t("我的房间昵称")}<div className="input-action"><input required value={name} maxLength={24} onChange={e => setName(e.target.value)} /><Button variant="secondary">{t("修改昵称")}</Button></div></label></form>
+    {owner && <><div className="management-line"><span><strong>{t("锁定房间")}</strong><small>{t("锁定后暂停新成员加入。")}</small></span><Button variant="secondary" onClick={() => void app.setLocked(!app.room?.locked).catch(() => {})}>{app.room?.locked ? t("解除锁定") : t("锁定")}</Button></div>
+      <form onSubmit={async e => { e.preventDefault(); try { await app.changePassword(password); setPassword(""); setNote(t("已提交密码更改。")); } catch { /* shown in dialog */ } }}><label>{t("更改房间密码")}<div className="input-action"><input type="password" autoComplete="new-password" value={password} onChange={e => setPassword(e.target.value)} maxLength={128} placeholder={t("留空可移除密码")} /><Button variant="secondary">{t("更新密码")}</Button></div></label></form>
+      {note && <p className="form-note" role="status">{note}</p>}
+      <div className="management-line"><span><strong>{t("关闭此房间")}</strong><small>{t("所有成员将断开，邀请链接失效。")}</small></span><Button variant="danger" onClick={() => { if (confirmClose) void app.closeRoom().catch(() => {}); else setConfirmClose(true); }}>{confirmClose ? t("确认关闭") : t("关闭房间")}</Button></div></>}
+  </div>;
+}
+
+export function Room({ app, onSettings, onLeave }: { app: MeshChat; onSettings(tab: SettingsTab): void; onLeave(): void }) {
+  const { t, language, message } = useI18n();
+  const room = app.room!;
+  const [text,setText] = useState("");
+  const [fail,setFail] = useState("");
+  const [copied,setCopied] = useState(false);
+  const [invite,setInvite] = useState("");
+  const [manage,setManage] = useState(false);
+  const [selected,setSelected] = useState("");
+  const [ptt,setPtt] = useState(false);
+  const log = useRef<HTMLDivElement>(null);
+  const atBottom = useRef(true);
+  const participant = app.members.find(p => p.participantId === selected);
+  const mesh = app.mesh;
+  const messages = app.media.messages;
+  const chatPeers = Object.values(app.media.peers).filter(peer => peer.chatReady).length;
+  const pttEnabled = app.settings.pushToTalk;
+  const [volumeByMember, setVolumeByMember] = useState<Record<string, number>>({});
+  useEffect(() => {
+    if (atBottom.current && log.current) log.current.scrollTop = log.current.scrollHeight;
+  }, [messages.length]);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 2200);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  useEffect(() => {
+    if (!pttEnabled || !mesh) return;
+    function release() { mesh?.setPushActive(false); setPtt(false); }
+    function key(e: KeyboardEvent) {
+      if (e.code !== "Space" || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.type === "keyup") { release(); return; }
+      if (document.querySelector("dialog[open]") || (e.target instanceof HTMLElement && e.target.closest("input,textarea,select,button,[contenteditable=true]"))) return;
+      e.preventDefault(); mesh?.setPushActive(true); setPtt(true);
+    }
+    window.addEventListener("keydown",key); window.addEventListener("keyup",key); window.addEventListener("blur",release);
+    return () => { window.removeEventListener("keydown",key); window.removeEventListener("keyup",key); window.removeEventListener("blur",release); mesh.setPushActive(false); };
+  }, [mesh,pttEnabled]);
+  async function copy() {
+    try { const url = await app.inviteLink(); try { await navigator.clipboard.writeText(url); setCopied(true); } catch { setInvite(url); } } catch { /* API displays the error */ }
+  }
+  return <main className="main room-view"><div className="room-heading"><div><div className="room-status"><i className={app.status === "connected" ? "online" : ""} />{t(statusText[app.status])}{room.locked && <><LockKeyhole size={14} />{t("已锁定")}</>}</div><h1>{room.name}</h1></div>
+    <div className="room-actions"><Button variant="secondary" onClick={() => setManage(true)}><Settings2 size={16} />{t("房间设置")}</Button><Button onClick={copy}>{copied ? <Check size={16} /> : <Copy size={16} />}{copied ? t("已复制") : t("复制邀请链接")}</Button></div></div>
+    <div className="room-layout"><section className="stage panel"><div className="panel-head"><h2><AudioLines />{t("语音空间")}</h2><span><UsersRound size={15} />{app.members.length} / {room.maxMembers}</span></div>
+      <div className="member-grid">{app.members.map(person => <Participant key={person.participantId} person={person} app={app} owner={person.participantId === room.ownerId} onInspect={() => setSelected(person.participantId)} />)}</div>
+      {app.media.relayRequests.map(id => <div key={id} className="relay-request"><p>{t("与 {name} 的直连未成功。允许此连接使用 TURN 中继？", { name: app.members.find(m => m.participantId === id)?.username ?? t("成员") })}</p><Button size="small" onClick={() => mesh?.allowRelay(id)}>{t("允许中继")}</Button><Button size="small" variant="secondary" onClick={() => mesh?.denyRelay(id)}>{t("仅使用直连")}</Button></div>)}
+      <div className="voice-controls"><Button size="small" variant="secondary" onClick={() => void app.setMuted(!app.media.muted).catch(() => {})}>{app.media.muted ? <MicOff /> : <Mic />}{app.media.muted ? t("开启麦克风") : t("静音")}</Button><Button size="small" variant="secondary" onClick={() => mesh?.setDeafened(!app.media.deafened)}>{app.media.deafened ? <HeadphoneOff /> : <Headphones />}{app.media.deafened ? t("开启听筒") : t("关闭听筒")}</Button>
+        {pttEnabled && <Button size="small" variant={ptt ? "lime":"secondary"} onKeyDown={e => { if (e.code === "Space" || e.code === "Enter") { e.preventDefault(); mesh?.setPushActive(true); setPtt(true); } }} onKeyUp={() => { mesh?.setPushActive(false); setPtt(false); }} onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); mesh?.setPushActive(true); setPtt(true); }} onLostPointerCapture={() => { mesh?.setPushActive(false); setPtt(false); }} onBlur={() => { mesh?.setPushActive(false); setPtt(false); }}>{ptt ? t("正在发言") : t("按住说话")}</Button>}
+        <Button size="icon" variant="ghost" aria-label={t("音频设置")} onClick={() => onSettings("audio")}><Settings2 /></Button>
+        <Button size="small" variant="danger" onClick={onLeave}><LogOut />{t("离开房间")}</Button></div>
+    </section><section className="chat panel"><div className="panel-head"><h2><MessageSquare />{t("文字聊天")}</h2><span>{app.media.syncing ? t("同步历史中…") : t("已连接 {count} 人", { count: chatPeers })}</span></div>
+      <div ref={log} className="chat-log" role="log" aria-label={t("聊天记录")} onScroll={e => { const el=e.currentTarget; atBottom.current=el.scrollHeight-el.clientHeight-el.scrollTop<60; }}>
+        {!messages.length && <div className="chat-empty"><Radio /><strong>{t("开始房间对话")}</strong><p>{t("发送第一条消息，它会直接传给已连接的成员。")}</p></div>}
+        {messages.map(m => <article className="message" key={m.id}><div><strong>{m.username}</strong><time dateTime={new Date(m.createdAt).toISOString()}>{new Date(m.createdAt).toLocaleTimeString(language,{hour:"2-digit",minute:"2-digit"})}</time></div><p>{m.content}</p>{m.senderId === app.selfId && <small>{t("已送达 {count} 人", { count: m.receivedBy.length })}</small>}</article>)}
+      </div><form className="composer" onSubmit={e => { e.preventDefault(); if (!text.trim()) return; try { mesh?.sendChat(text.trim()); setText(""); setFail(""); atBottom.current=true; } catch (cause) { setFail(cause instanceof Error ? cause.message : "消息发送失败。"); } }}>
+        {fail && <p role="alert">{message(fail)}</p>}<input aria-label={t("聊天消息")} maxLength={2000} value={text} onChange={e => setText(e.target.value)} placeholder={t("输入消息…")} /><Button size="icon" disabled={!text.trim() || !mesh} aria-label={t("发送消息")}><Send size={17} /></Button></form>
+    </section></div>
+    <p className="room-note"><Activity size={15} />{t("点击成员可查看连接诊断或调节音量。")}</p>
+    {manage && <Dialog title={t("房间设置")} onClose={() => setManage(false)}>{app.error && <p role="alert" className="inline-feedback">{message(app.error)}</p>}<Management app={app} onDone={() => setManage(false)} /></Dialog>}
+    {participant && <Dialog title={t("成员详情")} onClose={() => setSelected("")}><Details key={participant.participantId} app={app} person={participant} initialVolume={volumeByMember[participant.participantId] ?? 1} onVolume={v => setVolumeByMember(prev => ({ ...prev, [participant.participantId]: v }))} /></Dialog>}
+    {invite && <Dialog title={t("房间邀请链接")} onClose={() => setInvite("")}><label>{t("复制以下链接")}<input readOnly value={invite} onFocus={e => e.target.select()} /></label></Dialog>}
+  </main>;
+}

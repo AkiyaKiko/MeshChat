@@ -1,0 +1,82 @@
+@import "tailwindcss";
+
+:root {
+  font-family: Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  color-scheme: light;
+  color: var(--ink);
+  background: var(--page);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  --ink: #202820;
+  --muted: #5b665c;
+  --page: #f6f7f3;
+  --surface: #fff;
+  --topbar: #fbfcf9;
+  --sidebar: #edf0e9;
+  --soft: #f4f7f1;
+  --tile: #e9f0e5;
+  --field: #f9fbf7;
+  --hover: #e5eee2;
+  --selected: #e0eadc;
+  --line: #e3e7df;
+  --divider: #ebeee9;
+  --field-line: #dce5da;
+  --strong-line: #819b81;
+  --accent-text: #2e4c38;
+  --accent-icon: #4e7756;
+  --accent: #568459;
+  --online: #4b8154;
+  --offline: #9caa9b;
+  --primary: #244a34;
+  --primary-hover: #326448;
+  --primary-ink: #fff;
+  --danger: #8a332b;
+  --danger-bg: #fff3ef;
+  --danger-hover: #ffe4dc;
+  --danger-line: #eddbd5;
+  --backdrop: #192c2588;
+  --dialog-shadow: #1b2d2840;
+  --lime: #c5f683;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ink: #edf4ed;
+  --muted: #acbdb0;
+  --page: #101712;
+  --surface: #1a241d;
+  --topbar: #18211b;
+  --sidebar: #151f18;
+  --soft: #243228;
+  --tile: #2d4033;
+  --field: #121c16;
+  --hover: #304438;
+  --selected: #2a4233;
+  --line: #35483a;
+  --divider: #2d3d31;
+  --field-line: #4c6553;
+  --strong-line: #829c87;
+  --accent-text: #c6e5c8;
+  --accent-icon: #a7c9ac;
+  --accent: #a6d88d;
+  --online: #8bcc86;
+  --offline: #83968a;
+  --primary: #a6d88d;
+  --primary-hover: #bee7ac;
+  --primary-ink: #172917;
+  --danger: #ffb9ad;
+  --danger-bg: #3c2523;
+  --danger-hover: #50312d;
+  --danger-line: #74504a;
+  --backdrop: #060d09ae;
+  --dialog-shadow: #050907a6;
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; }
+button { cursor: pointer; }
+button:disabled { cursor: not-allowed; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+button, input, select { font: inherit; }
+button:disabled { opacity: .55; }
+button, a { -webkit-tap-highlight-color: transparent; }
+a { text-decoration: none; color: inherit; }
+input, select { min-width: 0; }

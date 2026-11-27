@@ -1,0 +1,89 @@
+import type { MeshSettings, PeerStats } from './types';
+
+type Counters = { time: number; bytes: number; received: number; lost: number };
+export type PreviousSample = { counters?: Counters };
+
+interface Stat {
+  id: string; type: string; timestamp: number; selectedCandidatePairId?: string;
+  selected?: boolean; nominated?: boolean; state?: string;
+  localCandidateId?: string; remoteCandidateId?: string; candidateType?: string;
+  address?: string; ip?: string; protocol?: string; currentRoundTripTime?: number;
+  availableOutgoingBitrate?: number; kind?: string; mediaType?: string;
+  bytesSent?: number; bytesReceived?: number; packetsReceived?: number; packetsLost?: number; jitter?: number;
+}
+
+function family(address?: string) {
+  if (address?.includes(':')) return 'IPv6 Direct';
+  if (address && /^\d{1,3}(\.\d{1,3}){3}$/.test(address)) return 'IPv4 Direct';
+  return undefined;
+}
+export function initialStats(pc: RTCPeerConnection): PeerStats {
+  return { iceState: pc.iceConnectionState, connectionState: pc.connectionState, route: 'Connecting',
+    speaking: false, chatReady: false };
+}
+export function connectionRoute(pc: RTCPeerConnection, selected?: PeerStats['route']): PeerStats['route'] {
+  if (pc.iceConnectionState === 'failed' || pc.connectionState === 'failed') return 'Failed';
+  if (pc.iceConnectionState === 'disconnected' || pc.connectionState === 'disconnected') return 'Reconnecting';
+  if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') return selected ?? 'Unknown';
+  return 'Connecting';
+}
+export async function sampleStats(pc: RTCPeerConnection, previous: PreviousSample): Promise<PeerStats> {
+  const result = await pc.getStats();
+  const rows: Stat[] = [];
+  result.forEach(stat => rows.push(stat));
+  const get = (id?: string): Stat | undefined => id ? result.get(id) : undefined;
+  const transport = rows.find(s => s.type === 'transport' && s.selectedCandidatePairId);
+  const pairs = rows.filter(s => s.type === 'candidate-pair' && s.state === 'succeeded');
+  const nominated = pairs.filter(s => s.nominated);
+  const pair = get(transport?.selectedCandidatePairId) ?? pairs.find(s => s.selected) ??
+    (nominated.length === 1 ? nominated[0] : undefined);
+  const local = get(pair?.localCandidateId);
+  const remote = get(pair?.remoteCandidateId);
+  const route = local?.candidateType === 'relay' || remote?.candidateType === 'relay'
+    ? 'TURN Relay' : family(local?.address ?? local?.ip) ?? family(remote?.address ?? remote?.ip);
+  const audio = rows.filter(s => (s.kind ?? s.mediaType) === 'audio');
+  const reportedAddresses = new Set(rows.filter(s => s.type === 'local-candidate')
+    .map(s => s.address ?? s.ip).filter(address => family(address)));
+  const sending = audio.find(s => s.type === 'outbound-rtp');
+  const receiving = audio.find(s => s.type === 'inbound-rtp');
+  const feedback = audio.find(s => s.type === 'remote-inbound-rtp');
+  const stats: PeerStats = {
+    ...initialStats(pc), route: connectionRoute(pc, route),
+    localType: local?.candidateType, remoteType: remote?.candidateType, protocol: local?.protocol ?? remote?.protocol,
+    bytesSent: pair?.bytesSent, bytesReceived: pair?.bytesReceived,
+    ipv4Candidates: reportedAddresses.size ? [...reportedAddresses].filter(address => family(address) === 'IPv4 Direct').length : undefined,
+    ipv6Candidates: reportedAddresses.size ? [...reportedAddresses].filter(address => family(address) === 'IPv6 Direct').length : undefined,
+    rttMs: pair?.currentRoundTripTime === undefined ? undefined : Math.round(pair.currentRoundTripTime * 1000),
+    jitterMs: receiving?.jitter === undefined ? undefined : Math.round(receiving.jitter * 1000),
+    outgoingKbps: pair?.availableOutgoingBitrate === undefined ? undefined : Math.round(pair.availableOutgoingBitrate / 1000),
+  };
+  const time = sending?.timestamp ?? receiving?.timestamp;
+  if (time !== undefined) {
+    const sample = { time, bytes: sending?.bytesSent ?? 0, received: receiving?.packetsReceived ?? 0,
+      lost: Math.max(0, receiving?.packetsLost ?? feedback?.packetsLost ?? 0) };
+    const last = previous.counters;
+    if (last && time > last.time) {
+      if (sending && sample.bytes >= last.bytes) stats.bitrateKbps = Math.round((sample.bytes - last.bytes) * 8 / (time - last.time));
+      const losses = Math.max(0, sample.lost - last.lost);
+      const total = Math.max(0, sample.received - last.received) + losses;
+      if (total) stats.lossPercent = Math.round(losses * 1000 / total) / 10;
+    }
+    previous.counters = sample;
+  }
+  return stats;
+}
+
+export async function limitBitrate(sender: RTCRtpSender | undefined, settings: MeshSettings, stats: PeerStats) {
+  if (!sender?.track) return;
+  const rates = { economy: 16, standard: 24, clear: 32, high: 48, custom: Math.max(16, Math.min(64, settings.customKbps)) };
+  let kbps: number;
+  if (settings.bitrate === 'adaptive') {
+    kbps = (stats.lossPercent ?? 0) >= 5 || (stats.rttMs ?? 0) > 350 ? 16
+      : (stats.lossPercent ?? 0) >= 2 || (stats.rttMs ?? 0) > 180 ? 24 : 32;
+    if (stats.outgoingKbps !== undefined) kbps = Math.max(16, Math.min(kbps, stats.outgoingKbps * 0.65));
+  } else kbps = rates[settings.bitrate];
+  const params = sender.getParameters();
+  if (!params.encodings?.length || params.encodings[0].maxBitrate === Math.round(kbps * 1000)) return;
+  params.encodings[0].maxBitrate = Math.round(kbps * 1000);
+  await sender.setParameters(params);
+}

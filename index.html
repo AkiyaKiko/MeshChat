@@ -1,14 +1,28 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 	<head>
 		<meta charset="UTF-8" />
-		<link rel="icon" type="image/svg+xml" href="/vite.svg" />
+		<link rel="icon" type="image/svg+xml" href="/meshchat.svg" />
+		<meta name="theme-color" content="#f6f7f3" />
+		<meta name="referrer" content="no-referrer" />
+		<meta name="description" content="MeshChat 临时多人语音和文字房间，通过邀请链接建立点对点连接。" />
 		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-		<title>Vite + React + TS</title>
+		<script>
+			(() => {
+				const systemTheme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+				let theme = systemTheme;
+				try {
+					const saved = localStorage.getItem("meshchat.theme");
+					if (saved === "dark" || saved === "light") theme = saved;
+				} catch {}
+				document.documentElement.dataset.theme = theme;
+			})();
+		</script>
+		<title>MeshChat · 语音大厅</title>
 	</head>
 
 	<body>
 		<div id="root"></div>
-		<script type="module" src="/src/react-app/main.tsx"></script>
+		<script type="module" src="/src/client/main.tsx"></script>
 	</body>
 </html>
