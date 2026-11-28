@@ -2,6 +2,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RoomAudio } from '../../src/client/rtc/audio';
 import { DBFS_FLOOR, rmsToDbfs, signalRms, VoiceActivityDetector } from '../../src/client/rtc/voiceActivity';
 import { defaultSettings } from '../../src/client/rtc/types';
+import { DenoiseError } from '../../src/client/rtc/denoise';
+
+const denoise = vi.hoisted(() => ({ create: vi.fn() }));
+vi.mock('../../src/client/rtc/denoise', () => ({
+  RNNOISE_SAMPLE_RATE: 48000,
+  DenoiseNode: denoise,
+  DenoiseError: class extends Error { constructor(readonly reason: string) { super(reason); } },
+}));
 
 describe('float RMS and dBFS', () => {
   it.each([
@@ -24,40 +32,33 @@ describe('float RMS and dBFS', () => {
 describe('speaking hysteresis', () => {
   it('requires 200 ms at or above threshold and rejects a short spike', () => {
     const detector = new VoiceActivityDetector();
-    expect(detector.update(-39, -38, 0)).toBe(false);
-    expect(detector.update(-30, -38, 100)).toBe(false);
-    expect(detector.update(-55, -38, 220)).toBe(false);
-    expect(detector.update(-38, -38, 300)).toBe(false);
-    expect(detector.update(-30, -38, 499)).toBe(false);
-    expect(detector.update(-38, -38, 500)).toBe(true);
+    expect(detector.update(-39, 0)).toBe(false);
+    expect(detector.update(-30, 100)).toBe(false);
+    expect(detector.update(-55, 220)).toBe(false);
+    expect(detector.update(-38, 300)).toBe(false);
+    expect(detector.update(-30, 499)).toBe(false);
+    expect(detector.update(-38, 500)).toBe(true);
   });
 
   it('retains speaking around the threshold and through short gaps, then releases after 400 ms', () => {
     const detector = new VoiceActivityDetector();
-    detector.update(-32, -38, 0);
-    expect(detector.update(-32, -38, 200)).toBe(true);
-    expect(detector.update(-42, -38, 300)).toBe(true);
-    expect(detector.update(-38.5, -38, 420)).toBe(true);
-    expect(detector.update(-41, -38, 600)).toBe(true);
-    expect(detector.update(-42, -38, 700)).toBe(true);
-    expect(detector.update(-42, -38, 1099)).toBe(true);
-    expect(detector.update(-42, -38, 1100)).toBe(false);
-  });
-
-  it('re-evaluates immediately when the threshold changes while honoring the hold times', () => {
-    const detector = new VoiceActivityDetector();
-    detector.update(-45, -38, 0);
-    expect(detector.update(-45, -38, 500)).toBe(false);
-    expect(detector.update(-45, -50, 500)).toBe(false);
-    expect(detector.update(-45, -50, 700)).toBe(true);
-    expect(detector.update(-45, -30, 700)).toBe(true);
-    expect(detector.update(-45, -30, 1100)).toBe(false);
+    detector.update(-32, 0);
+    expect(detector.update(-32, 200)).toBe(true);
+    expect(detector.update(-42, 300)).toBe(true);
+    expect(detector.update(-38.5, 420)).toBe(true);
+    expect(detector.update(-41, 600)).toBe(true);
+    expect(detector.update(-42, 700)).toBe(true);
+    expect(detector.update(-42, 1099)).toBe(true);
+    expect(detector.update(-42, 1100)).toBe(false);
   });
 });
 
 class TestTrack {
   readyState = 'live';
   enabled = true;
+  constructor(private settings: MediaTrackSettings = {}) {}
+  getSettings() { return this.settings; }
+  getCapabilities() { return { noiseSuppression: [true, false] }; }
   stop() { this.readyState = 'ended'; }
 }
 
@@ -68,8 +69,9 @@ class TestStream {
 }
 
 class TestNode {
-  connect = vi.fn();
-  disconnect = vi.fn();
+  outputs = new Set<TestNode>();
+  connect(target: TestNode) { this.outputs.add(target); return target; }
+  disconnect() { this.outputs.clear(); }
   gain = { value: 1 };
 }
 
@@ -79,11 +81,20 @@ class TestAnalyser extends TestNode {
 }
 
 describe('room voice activity', () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => { vi.unstubAllGlobals(); denoise.create.mockReset(); });
 
-  it('uses the same threshold for local and remote analysers with separate state and immediate mute/PTT', async () => {
+  function setup({ stuckNS = false }: { stuckNS?: boolean } = {}) {
     const analysers: TestAnalyser[] = [];
-    const capture = vi.fn(async () => new TestStream([new TestTrack()]));
+    const gains: TestNode[] = [];
+    const destination = Object.assign(new TestNode(), { stream: new TestStream([new TestTrack()]) });
+    const capture = vi.fn(async ({ audio }: { audio: MediaTrackConstraints }) => {
+      const value = (key: 'noiseSuppression' | 'autoGainControl' | 'echoCancellation') => {
+        const constraint = audio[key] as ConstrainBooleanParameters | undefined;
+        return constraint?.exact ?? constraint?.ideal;
+      };
+      return new TestStream([new TestTrack({ noiseSuppression: stuckNS || value('noiseSuppression'),
+        echoCancellation: value('echoCancellation'), autoGainControl: value('autoGainControl'), sampleRate: 48000, channelCount: 1 })]);
+    });
     const contexts = vi.fn();
     vi.stubGlobal('document', new EventTarget());
     vi.stubGlobal('window', new EventTarget());
@@ -92,11 +103,12 @@ describe('room voice activity', () => {
     vi.stubGlobal('Audio', class { pause() {} });
     vi.stubGlobal('AudioContext', class {
       state = 'running';
+      sampleRate = 48000;
       destination = new TestNode();
       constructor() { contexts(); }
-      createGain() { return new TestNode(); }
+      createGain() { const node = new TestNode(); gains.push(node); return node; }
       createMediaStreamSource() { return new TestNode(); }
-      createMediaStreamDestination() { return { stream: new TestStream([new TestTrack()]) }; }
+      createMediaStreamDestination() { return destination; }
       createAnalyser() {
         const analyser = new TestAnalyser();
         analysers.push(analyser);
@@ -104,7 +116,13 @@ describe('room voice activity', () => {
       }
       async close() { this.state = 'closed'; }
     });
-    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: capture, getSupportedConstraints: () => ({}) } });
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: capture,
+      getSupportedConstraints: () => ({ echoCancellation: true, noiseSuppression: true, autoGainControl: true }) } });
+    return { analysers, gains, destination, capture, contexts };
+  }
+
+  it('uses the same rules for local and remote analysers with separate state and immediate mute/PTT', async () => {
+    const { analysers, capture, contexts } = setup();
     const room = new RoomAudio(defaultSettings, () => {});
     try {
       await room.capture();
@@ -112,17 +130,14 @@ describe('room voice activity', () => {
       room.attach('second', new TestTrack() as unknown as MediaStreamTrack);
       const track = room.track;
       const [local, first, second] = analysers;
-      local.amplitude = first.amplitude = 0.008;
+      local.amplitude = first.amplitude = 0.02;
       second.amplitude = 0.002;
       const sample = (now: number) => {
         room.sampleInput(now);
         return [room.selfSpeaking, room.isSpeaking('first', now), room.isSpeaking('second', now)];
       };
       expect(sample(0)).toEqual([false, false, false]);
-      expect(sample(200)).toEqual([false, false, false]);
-      room.setSpeakingThreshold(-50);
-      expect(sample(200)).toEqual([false, false, false]);
-      expect(sample(400)).toEqual([true, true, false]);
+      expect(sample(200)).toEqual([true, true, false]);
       expect(room.track).toBe(track);
       expect(track?.enabled).toBe(true);
       room.setPeerVolume('first', 0);
@@ -132,7 +147,7 @@ describe('room voice activity', () => {
       expect(room.selfSpeaking).toBe(false);
       expect(sample(600)).toEqual([false, true, false]);
       room.setMuted(false);
-      await room.configure({ ...defaultSettings, speakingThresholdDbfs: -50, pushToTalk: true });
+      await room.configure({ ...defaultSettings, pushToTalk: true });
       expect(sample(800)).toEqual([false, true, false]);
       room.setPushActive(true);
       expect(sample(800)).toEqual([false, true, false]);
@@ -144,6 +159,60 @@ describe('room voice activity', () => {
       expect(sample(1200)).toEqual([false, false, false]);
       expect(capture).toHaveBeenCalledOnce();
       expect(contexts).toHaveBeenCalledOnce();
+    } finally { room.close(); }
+  });
+
+  it('switches a single upstream graph, preserves AEC/AGC settings and recovers after a processor fault', async () => {
+    const { gains, destination, capture, contexts } = setup();
+    const trouble = vi.fn();
+    const settings = { ...defaultSettings, autoGainControl: false };
+    const enhanced = { ...settings, audioProcessingMode: 'enhanced' as const };
+    const node = new TestNode();
+    const enhancer = { node, healthy: true, dispose: vi.fn(() => node.disconnect()) };
+    let fault: (reason: string) => void = () => {};
+    denoise.create.mockImplementation(async (_context, _signal, handler) => { fault = handler; return enhancer; });
+    const room = new RoomAudio(settings, () => {}, trouble);
+    try {
+      await room.capture();
+      const track = room.track;
+      expect(denoise.create).not.toHaveBeenCalled();
+      expect(room.diagnostics.effects).toMatchObject({ echoCancellation: { applied: true },
+        noiseSuppression: { applied: true }, autoGainControl: { applied: false } });
+      await room.configure(enhanced);
+      expect(capture.mock.calls[1][0].audio).toMatchObject({ noiseSuppression: { exact: false },
+        echoCancellation: { ideal: true }, autoGainControl: { ideal: false } });
+      expect(room.diagnostics).toMatchObject({ status: 'active', mode: 'enhanced', rnnoise: true,
+        sampleRate: 48000, effects: { noiseSuppression: { requested: false, applied: false } } });
+      await room.configure({ ...enhanced, echoCancellation: false });
+      expect(denoise.create).toHaveBeenCalledOnce();
+      expect(gains.filter(gain => gain.outputs.has(destination))).toHaveLength(1);
+      fault('runtime');
+      await vi.waitFor(() => expect(denoise.create).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(room.diagnostics).toMatchObject({ mode: 'standard', status: 'fallback',
+        issue: 'runtime', rnnoise: false, effects: { noiseSuppression: { applied: true } } }));
+      expect(enhancer.dispose).toHaveBeenCalledOnce();
+      expect(trouble).toHaveBeenCalledWith('runtime');
+      expect(room.track).toBe(track);
+      expect(track?.enabled).toBe(true);
+      expect(contexts).toHaveBeenCalledOnce();
+      expect(gains.filter(gain => gain.outputs.has(destination))).toHaveLength(1);
+    } finally { room.close(); }
+  });
+
+  it.each(['sample-rate', 'model', 'native-ns'] as const)('publishes a reason and sends Standard on %s failure', async reason => {
+    setup({ stuckNS: reason === 'native-ns' });
+    const node = new TestNode();
+    const dispose = vi.fn();
+    if (reason === 'native-ns') denoise.create.mockResolvedValue({ node, healthy: true, dispose });
+    else denoise.create.mockRejectedValue(new DenoiseError(reason));
+    const trouble = vi.fn();
+    const room = new RoomAudio({ ...defaultSettings, audioProcessingMode: 'enhanced' }, () => {}, trouble);
+    try {
+      await room.capture();
+      expect(room.diagnostics).toMatchObject({ mode: 'standard', issue: reason, rnnoise: false });
+      expect(room.track?.enabled).toBe(true);
+      expect(trouble).toHaveBeenCalledWith(reason);
+      if (reason === 'native-ns') expect(dispose).toHaveBeenCalledOnce();
     } finally { room.close(); }
   });
 });

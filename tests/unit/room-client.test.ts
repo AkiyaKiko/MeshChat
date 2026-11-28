@@ -11,7 +11,6 @@ vi.mock('../../src/client/rtc', () => ({
     setUsername() {}
     playMembershipSound() {}
     setTyping() {}
-    setSpeakingThreshold() {}
     async setSettings() {}
     startMicrophone() { return Promise.resolve() }
     close() {}
@@ -191,33 +190,14 @@ describe('room client', () => {
     expect(readSettings()).toMatchObject({ membershipSounds: false, relayPolicy: 'direct', turnPassword: '', turnUsername: '', turnUrl: '', messageSoundEnabled: false, inAppNotificationsEnabled: false, desktopNotificationsEnabled: true, silentDesktopNotifications: false })
   })
 
-  it('defaults legacy or invalid voice thresholds without discarding other preferences', () => {
-    expect(defaultSettings.speakingThresholdDbfs).toBe(-38)
-    for (const speakingThresholdDbfs of [undefined, -61, -19, -38.5, '-40', null]) {
-      localStorage.setItem('meshchat.settings.v1', JSON.stringify({ inputVolume: 0.7, speakingThresholdDbfs }))
-      expect(readSettings()).toMatchObject({ inputVolume: 0.7, speakingThresholdDbfs: -38 })
+  it('defaults older preferences to Standard and persists Enhanced with the original capture controls', () => {
+    expect(defaultSettings.audioProcessingMode).toBe('standard')
+    for (const audioProcessingMode of [undefined, 'unknown', 1]) {
+      localStorage.setItem('meshchat.settings.v1', JSON.stringify({ inputVolume: 0.7, audioProcessingMode }))
+      expect(readSettings()).toMatchObject({ inputVolume: 0.7, audioProcessingMode: 'standard' })
     }
-    expect(client.store.getState().settings.speakingThresholdDbfs).toBe(-38)
-  })
-
-  it('applies and persists only the speaking threshold in a connected room', async () => {
-    await enter()
-    const mesh = client.store.getState().mesh!
-    const updateThreshold = vi.spyOn(mesh, 'setSpeakingThreshold')
-    const updateSettings = vi.spyOn(mesh, 'setSettings')
-    const microphone = vi.spyOn(mesh, 'startMicrophone')
-    const socket = FakeSocket.latest
-    client.setSpeakingThreshold(-60)
-    expect(updateThreshold).toHaveBeenCalledExactlyOnceWith(-60)
-    expect(readSettings().speakingThresholdDbfs).toBe(-60)
-    client.setSpeakingThreshold(-20)
-    client.setSpeakingThreshold(-19)
-    expect(updateThreshold).toHaveBeenCalledTimes(2)
-    expect(readSettings().speakingThresholdDbfs).toBe(-20)
-    expect(updateSettings).not.toHaveBeenCalled()
-    expect(microphone).not.toHaveBeenCalled()
-    expect(FakeSocket.latest).toBe(socket)
-    expect(socket.close).not.toHaveBeenCalled()
+    saveSettings({ ...defaultSettings, audioProcessingMode: 'enhanced', autoGainControl: false })
+    expect(readSettings()).toMatchObject({ audioProcessingMode: 'enhanced', autoGainControl: false, noiseSuppression: true })
   })
 
   it('accepts same-site invitations and rejects unrelated origins', () => {

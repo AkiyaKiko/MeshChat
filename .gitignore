@@ -20,9 +20,11 @@ coverage/
 *.pfx
 
 # Playwright output
-test-results/
-playwright-report/
-playwright/.cache/
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
+/playwright/.auth/
 
 # Logs and diagnostics
 logs/
@@ -36,4 +38,5 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 .idea/
 .DS_Store
 Thumbs.db
+Desktop.ini
 *.orig

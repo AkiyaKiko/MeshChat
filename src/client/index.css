@@ -1,7 +1,8 @@
-@import "tailwindcss";
-
 :root {
   font-family: Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  line-height: 1.5;
+  tab-size: 4;
+  -webkit-text-size-adjust: 100%;
   color-scheme: light;
   color: var(--ink);
   background: var(--page);
@@ -72,13 +73,28 @@
   --backdrop: #060d09ae;
   --dialog-shadow: #050907a6;
 }
-* { box-sizing: border-box; }
+*, ::before, ::after { box-sizing: border-box; }
 body { margin: 0; min-width: 320px; }
+:where(h1, h2, h3, p, dl, dd, ul) { margin: 0; }
+:where(ul) { padding: 0; list-style: none; }
+:where(svg, canvas) { display: block; }
+:where(small) { font-size: 80%; }
+:where(button, input, select) {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+}
+::placeholder { opacity: 1; }
+@supports (not (-webkit-appearance: -apple-pay-button)) or (contain-intrinsic-size: 1px) {
+  ::placeholder { color: color-mix(in oklab, currentcolor 50%, transparent); }
+}
 button { cursor: pointer; }
-button:disabled { cursor: not-allowed; }
+button:disabled { cursor: not-allowed; opacity: .55; }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
-button, input, select { font: inherit; }
-button:disabled { opacity: .55; }
 button, a { -webkit-tap-highlight-color: transparent; }
 a { text-decoration: none; color: inherit; }
 input, select { min-width: 0; }

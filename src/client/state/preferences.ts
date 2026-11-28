@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { defaultSettings, isVoiceThreshold, voiceThreshold, type MeshSettings } from '../rtc/types'
+import { defaultSettings, type MeshSettings } from '../rtc/types'
 import { membershipSchema, type Membership } from './protocol'
 
 const membershipKey = (roomId: string) => 'meshchat.member.' + roomId
@@ -43,7 +43,7 @@ const persistedSettings = z.object({
   inputVolume: z.number().min(0).max(2), outputVolume: z.number().min(0).max(2),
   echoCancellation: z.boolean(), noiseSuppression: z.boolean(), autoGainControl: z.boolean(),
   pushToTalk: z.boolean(), membershipSounds: z.boolean(), shareHistory: z.boolean(),
-  speakingThresholdDbfs: z.number().refine(isVoiceThreshold).catch(voiceThreshold.defaultValue),
+  audioProcessingMode: z.enum(['standard', 'enhanced']).catch('standard'),
   messageSoundEnabled: z.boolean(), inAppNotificationsEnabled: z.boolean(),
   desktopNotificationsEnabled: z.boolean(), silentDesktopNotifications: z.boolean(),
   bitrate: z.enum(['adaptive', 'economy', 'standard', 'clear', 'high', 'custom']),

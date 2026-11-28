@@ -43,12 +43,16 @@ export class MeshTransport {
   private levelTimer: number;
   private statsTimer: number;
   private level = 0;
+  private peak = 0;
+  private clipping = false;
   private probes = new Set<() => void>();
 
   constructor(private options: MeshOptions) {
     this.settings = options.settings;
     this.username = options.username;
-    this.audio = new RoomAudio(this.settings, () => this.publish());
+    this.audio = new RoomAudio(this.settings, () => this.publish(), () => {
+      options.onError('增强降噪不可用，详情见音频设置。');
+    });
     this.chat = new RoomChat(options.roomId, options.selfId, () => this.publish(), options.onError, options.onMessage);
     this.chat.shareHistory = this.settings.shareHistory;
     this.levelTimer = window.setInterval(() => this.meter(), METER_INTERVAL_MS);
@@ -65,7 +69,7 @@ export class MeshTransport {
       peers: Object.fromEntries([...this.peers].map(([id, p]) => [id, { ...p.stats,
         iceState: p.pc.iceConnectionState, connectionState: p.pc.connectionState, chatReady: this.chat.ready(id) }])),
       inputLevel: this.audio.muted ? 0 : this.level, micReady: this.audio.ready, muted: this.audio.muted,
-      selfSpeaking: this.audio.selfSpeaking,
+      selfSpeaking: this.audio.selfSpeaking, audio: this.audio.diagnostics,
       deafened: this.audio.deafened, relayRequests: [...this.peers.values()].filter(p => p.prompt).map(p => p.id),
     });
   }
@@ -76,19 +80,16 @@ export class MeshTransport {
     // Suppress small changes in the display meter. The detector uses the unrounded samples.
     const levelChanged = Math.abs(this.level - level) >= 0.01 || (level === 0 && this.level !== 0);
     if (levelChanged) this.level = level;
-    let changed = levelChanged || wasSpeaking !== this.audio.selfSpeaking;
+    const { peak, clipping } = this.audio.diagnostics;
+    const peakChanged = Math.abs(this.peak - peak) >= 0.01 || clipping !== this.clipping;
+    if (peakChanged) { this.peak = peak; this.clipping = clipping; }
+    let changed = levelChanged || peakChanged || wasSpeaking !== this.audio.selfSpeaking;
     for (const p of this.peers.values()) {
       const speaking = this.audio.isSpeaking(p.id, now);
       changed ||= p.stats.speaking !== speaking;
       p.stats.speaking = speaking;
     }
     if (changed) this.publish();
-  }
-  setSpeakingThreshold(value: number) {
-    if (this.settings.speakingThresholdDbfs === value) return;
-    this.settings = { ...this.settings, speakingThresholdDbfs: value };
-    this.audio.setSpeakingThreshold(value);
-    this.meter();
   }
   private async measure(p: Peer, periodic = false) {
     if (p.polling) return;
@@ -119,38 +120,39 @@ export class MeshTransport {
   sendChat(text: string) { this.chat.send(text, this.username); }
   startMicrophone(): Promise<void> {
     if (this.audio.ready || this.closed) return Promise.resolve();
-    this.capturing ??= this.audio.capture().then(async () => {
-      if (this.closed) return;
-      await Promise.all([...this.peers.values()].map(async p => {
-        if (p.audio) await p.audio.sender.replaceTrack(this.audio.track);
-      }));
-    }).finally(() => { this.capturing = undefined; });
+    this.capturing ??= this.audio.capture().then(() => this.syncMicrophoneTrack()).finally(() => { this.capturing = undefined; });
     return this.capturing;
+  }
+  private async syncMicrophoneTrack() {
+    if (this.closed) return;
+    const track = this.audio.track;
+    await Promise.all([...this.peers.values()].map(async p => {
+      if (p.audio && p.audio.sender.track !== track) await p.audio.sender.replaceTrack(track);
+    }));
   }
   async setSettings(settings: MeshSettings) {
     const old = this.settings;
-    this.setSpeakingThreshold(settings.speakingThresholdDbfs);
-    const otherChanged = (Object.keys(old) as (keyof MeshSettings)[])
-      .some(key => key !== 'speakingThresholdDbfs' && old[key] !== settings[key]);
-    if (!otherChanged) return;
+    if ((Object.keys(old) as (keyof MeshSettings)[]).every(key => old[key] === settings[key])) return;
     const relayChanged = old.turnUrl !== settings.turnUrl ||
       old.turnUsername !== settings.turnUsername || old.turnPassword !== settings.turnPassword;
     this.settings = settings;
     this.chat.shareHistory = settings.shareHistory;
-    for (const p of [...this.peers.values()]) {
-      if (!this.relayAllowed && (p.authorized || p.prompt || p.requestSent || p.requestReceived)) {
-        this.denyRelay(p.id);
-      } else if (p.prompt && settings.relayPolicy === 'auto') {
-        this.allowRelay(p.id);
-      } else if (p.authorized && relayChanged) {
-        this.installRelay(p);
-      } else if ((relayChanged || old.relayPolicy !== settings.relayPolicy) && !p.authorized && this.broken(p)) {
-        p.declined = false;
-        this.considerRelay(p);
+    if (relayChanged || old.relayPolicy !== settings.relayPolicy) {
+      for (const p of [...this.peers.values()]) {
+        if (!this.relayAllowed && (p.authorized || p.prompt || p.requestSent || p.requestReceived)) {
+          this.denyRelay(p.id);
+        } else if (p.prompt && settings.relayPolicy === 'auto') {
+          this.allowRelay(p.id);
+        } else if (p.authorized && relayChanged) {
+          this.installRelay(p);
+        } else if (!p.authorized && this.broken(p)) {
+          p.declined = false;
+          this.considerRelay(p);
+        }
       }
-      void this.measure(p);
     }
     await this.audio.configure(settings);
+    await this.syncMicrophoneTrack();
     this.publish();
   }
   private report(error: unknown) {

@@ -47,6 +47,19 @@ DataChannel 负责实时聊天、送达确认和最近 100 条历史的同步。
 
 浏览器采集和播放音频，默认开启回声消除、降噪和自动增益。用户可以选择输入和输出设备、调节输入和输出音量、启用空格键按住说话、调整每位成员音量并选择 Opus 码率。加入和离开时的提示音由当前浏览器播放，遵循输出设备、音量和听筒设置。
 
+### 麦克风音频处理
+
+| 模式 | 采集设置 | 本地处理链路 |
+| --- | --- | --- |
+| Standard（默认） | 按用户偏好请求浏览器的 AEC、NS 和 AGC | 麦克风 → 输入 Gain → 发送音轨 |
+| Enhanced | 保留独立的 AEC 和 AGC 设置，要求原生 NS 实际关闭 | 麦克风 → RNNoise AudioWorklet → 输入 Gain → 同一条发送音轨 |
+
+一个房间使用一个 AudioContext、一个共享的 MediaStreamDestination 和至多一个正在处理麦克风的 RNNoise 节点。浏览器负责对采集音频做采样率转换。切换时先初始化处理器及新麦克风轨，再断开旧链路、停止旧采集并接入新链路。发送音轨在整个过程中保持同一对象。
+
+增强模式固定使用 `@audio/neural-denoise@0.8.3`。Vite 打包官方处理器及其本地适配层，延迟加载单声道 Worklet 和约 3.5 MB 的站内模型。官方处理器将渲染块拼为 480 样本帧，并以 16 dB 限制最大衰减。48 kHz 且渲染块为 128 样本时延迟为 1408 样本，约 29.3 ms。RNNoise 使用 JavaScript DSP 与 WebAssembly SIMD 推理内核，所有处理都在设备本地。模型字节在页面内缓存，Worklet 注册按 AudioContext 缓存。 [库说明](https://www.npmjs.com/package/@audio/neural-denoise) · [许可证](../public/licenses/audio-neural-denoise-LICENSE.txt) · [版权声明](../public/licenses/audio-neural-denoise-NOTICE.txt)
+
+缺少 AudioWorklet、SIMD、48 kHz 或无法确认原生 NS 已关闭时回退到 Standard。模型、初始化、处理器异常、缓冲异常和非有限输出都会触发诊断及回退。音频设置同时显示请求约束、支持情况、轨道实际设置、采样率、RMS、峰值和削波提示。这些诊断留在本机。浏览器未公开底层设备掉帧时，页面无法直接测量硬件欠载。
+
 ## 房间连接与页面导航
 
 App 根据 URL 决定显示大厅还是当前房间。RoomClient 与 Zustand store 在 App 层保持存在，房间的 WebSocket、MeshTransport、麦克风、DataChannel 和聊天记录都由它们持有。回大厅、返回房间、浏览器前进或后退只改变页面。大厅的房间卡片可打开已有连接。尝试访问别的房间时会提示先离开当前房间。
@@ -67,7 +80,7 @@ RoomChat 只对首次收到的远端 `chat.message` 发出通知事件。消息 
 
 成员卡片在本地按说话状态分组，两组各自保留原成员顺序。本机使用输入音量判定，静音或 PTT 未按时不参与说话组。连接质量沿用每 3 秒的 WebRTC 采样。RTT ≥ 350 ms、丢包 ≥ 5% 或抖动 ≥ 40 ms 任一达标即记为弱样本。连续两次判为弱，连续三次正常采样判为良好。缺失数据打断计数并保留已判定状态。连接中、重连或失败时质量重置为未知。TURN 路径本身不影响质量判定。排序和质量状态仅用于本机显示。
 
-说话检测每 100 ms 读取 Web Audio 的浮点采样，以 `20 × log10(RMS)` 换算数字电平 dBFS。0 dBFS 代表数字满量程，测量物理声压需要另外校准麦克风。静音和无效电平使用有限的 −120 dBFS 下限。本机采样点位于输入增益之后，远端采样点位于播放增益之前。每条音轨独立积累时间，达到阈值 200 ms 后标为说话，低于阈值 3 dB 且持续 400 ms 后退出。阈值默认 −38 dBFS，调整后立即用于下一次判断，仅控制界面显示。
+说话检测每 100 ms 从输入增益之后采样，Enhanced 读取 RNNoise 已处理的信号。远端在播放增益之前采样。每条音轨独立用内部固定的 dBFS 参数判断，进入和退出分别有 200 ms 和 400 ms 的延时。说话状态只控制高亮和排序。
 
 网络设置接收以逗号或空格分隔的 `turn:` / `turns:` 地址及同一组用户名和密码。配置仅供当前页面使用，浏览器直接将这些值装入 ICE Server 配置。没有配置时继续尝试直连，关闭中继授权提示。
 
@@ -83,4 +96,4 @@ RoomChat 只对首次收到的远端 `chat.message` 发出通知事件。消息 
 
 迁移保留原 `v1` 历史，后续 `v2` 删除旧会话对象类及其存储，不触及房间对象命名空间。已存在的房间加载时丢弃旧版授权，保留房名、密码验证值和其他房间设置，仍遵循空房清理规则。旧客户端需刷新后重新加入。 [Cloudflare 迁移文档](https://developers.cloudflare.com/durable-objects/reference/durable-object-class-migrations-legacy/)
 
-GitHub Actions 只做 CI，运行依赖冻结安装、lint、Vitest、TypeScript、Wrangler Dry Run、Playwright 和构建。实际部署通过本地 Wrangler OAuth 执行 `pnpm deploy`，该命令按需应用 Durable Object 迁移。
+GitHub Actions 运行冻结安装、lint、Vitest、Playwright 和部署预检。`pnpm check` 校验 Worker 类型，并执行 TypeScript 检查、生产构建和 Wrangler Dry Run。发布时通过本地 Wrangler OAuth 执行 `pnpm run deploy`，该命令按需应用 Durable Object 迁移。

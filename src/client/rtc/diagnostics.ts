@@ -2,7 +2,7 @@ import type { MeshSettings, PeerStats } from './types';
 
 type Counters = { time: number; bytes?: number; received?: { id: string; packets: number; lost: number } };
 export type PreviousSample = { counters?: Counters };
-export const weakThresholds = { rttMs: 350, lossPercent: 5, jitterMs: 40 };
+const weakThresholds = { rttMs: 350, lossPercent: 5, jitterMs: 40 };
 export type QualityHistory = { quality: PeerStats['quality']; weak: number; normal: number };
 
 export function assessQuality(history: QualityHistory, stats: PeerStats): PeerStats['quality'] {

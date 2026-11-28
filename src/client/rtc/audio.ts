@@ -1,4 +1,5 @@
-import type { MeshSettings } from './types';
+import { audioEffects, type AudioDiagnostics, type AudioProcessingIssue, type AudioProcessingMode, type MeshSettings } from './types';
+import { DenoiseError, DenoiseNode, RNNOISE_SAMPLE_RATE } from './denoise';
 import { rmsToDbfs, signalRms, VoiceActivityDetector } from './voiceActivity';
 
 type SinkContext = AudioContext & { setSinkId?: (id: string) => Promise<void> };
@@ -34,14 +35,16 @@ export class RoomAudio {
   private volumes = new Map<string, number>();
   private samples = new Float32Array(512);
   private inputActivity = new VoiceActivityDetector();
-  private generation = 0;
+  private captureRequest?: AbortController;
+  private enhancer?: DenoiseNode;
+  private processing: AudioDiagnostics = { mode: 'standard', status: 'standard', rnnoise: false, rms: 0, peak: 0, clipping: false };
   private requestedMute = false;
   private pushActive = false;
   private closed = false;
   private nextCueAt = 0;
   deafened = false;
 
-  constructor(private settings: MeshSettings, private changed: () => void) {
+  constructor(private settings: MeshSettings, private changed: () => void, private trouble: (reason: AudioProcessingIssue) => void = () => {}) {
     document.addEventListener('pointerdown', this.resume);
     document.addEventListener('keydown', this.resume);
     window.addEventListener('blur', this.releasePush);
@@ -51,23 +54,26 @@ export class RoomAudio {
   get ready() { return this.input?.getAudioTracks()[0]?.readyState === 'live'; }
   get muted() { return !this.ready || this.requestedMute || (this.settings.pushToTalk && !this.pushActive); }
   get selfSpeaking() { return !this.muted && this.inputActivity.speaking; }
+  get diagnostics() { return { ...this.processing, sampleRate: this.context?.sampleRate }; }
   sampleInput(now: number) {
     if (this.muted) {
       this.inputActivity.reset();
       return 0;
     }
     const rms = readRms(this.analyser, this.samples);
-    this.inputActivity.update(rmsToDbfs(rms), this.settings.speakingThresholdDbfs, now);
+    let peak = 0;
+    for (const sample of this.samples) if (Number.isFinite(sample)) peak = Math.max(peak, Math.abs(sample));
+    this.processing.rms = rms;
+    this.processing.peak = peak;
+    this.processing.clipping = peak >= 0.999;
+    this.inputActivity.update(rmsToDbfs(rms), now);
     return Math.min(1, rms * 4);
   }
   isSpeaking(id: string, now: number) {
     const remote = this.remotes.get(id);
     if (!remote) return false;
     const dbfs = rmsToDbfs(readRms(remote.analyser, this.samples));
-    return remote.activity.update(dbfs, this.settings.speakingThresholdDbfs, now);
-  }
-  setSpeakingThreshold(value: number) {
-    this.settings = { ...this.settings, speakingThresholdDbfs: value };
+    return remote.activity.update(dbfs, now);
   }
 
   private resume = () => {
@@ -78,7 +84,10 @@ export class RoomAudio {
 
   private graph() {
     if (this.context) return this.context;
-    const ctx = new AudioContext() as SinkContext;
+    let ctx: SinkContext;
+    // Keep one destination/track across mode changes. The browser converts mic and playback rates.
+    try { ctx = new AudioContext({ sampleRate: RNNOISE_SAMPLE_RATE }) as SinkContext; }
+    catch { ctx = new AudioContext() as SinkContext; }
     this.context = ctx;
     this.output = ctx.createGain();
     this.output.gain.value = this.deafened ? 0 : unit(this.settings.outputVolume);
@@ -101,47 +110,141 @@ export class RoomAudio {
     else if (this.sink?.setSinkId) await this.sink.setSinkId(id);
   }
 
-  async capture() {
-    const current = ++this.generation;
+  async capture(mode = this.settings.audioProcessingMode, issue?: AudioProcessingIssue) {
+    if (this.closed) return;
+    this.captureRequest?.abort();
+    const operation = new AbortController();
+    const { signal } = operation;
+    this.captureRequest = operation;
+    const settings = this.settings;
+    let staged: DenoiseNode | undefined;
+    try {
+      const ctx = this.graph();
+      this.resume();
+      if (mode === 'enhanced') {
+        this.processing = { ...this.processing, status: 'loading', issue: undefined };
+        this.changed();
+        try {
+          staged = this.enhancer?.healthy ? this.enhancer : await DenoiseNode.create(ctx, signal, reason => {
+            if (this.enhancer && this.enhancer === staged) this.recover(reason);
+          });
+          if (signal.aborted) return;
+          await this.openInput(ctx, settings, 'enhanced', signal, staged);
+          return;
+        } catch (error) {
+          if (signal.aborted) return;
+          issue = error instanceof DenoiseError ? error.reason : 'initialization';
+          if (staged && staged !== this.enhancer) { staged.dispose(); staged = undefined; }
+          this.reportFallback(issue);
+        }
+      }
+      await this.openInput(ctx, settings, 'standard', signal, undefined, issue);
+    } finally {
+      if (staged && staged !== this.enhancer) staged.dispose();
+      if (this.captureRequest === operation) this.captureRequest = undefined;
+    }
+  }
+
+  private reportFallback(issue: AudioProcessingIssue) {
+    const unavailable = ['sample-rate', 'worklet-unsupported', 'native-ns', 'wasm'].includes(issue);
+    this.processing = { ...this.processing, status: unavailable ? 'unavailable' : 'fallback', issue };
+    this.changed();
+    this.trouble(issue);
+  }
+
+  private recover(issue: AudioProcessingIssue) {
+    this.releaseInput();
+    this.processing = { ...this.processing, mode: 'standard', rnnoise: false, effects: undefined, track: undefined };
+    this.applyMute();
+    this.reportFallback(issue);
+    void this.capture('standard', issue).catch(() => this.trouble('capture'));
+  }
+
+  private async openInput(ctx: AudioContext, settings: MeshSettings, mode: AudioProcessingMode, signal: AbortSignal,
+    enhancer?: DenoiseNode, issue?: AudioProcessingIssue) {
     const media = navigator.mediaDevices;
     if (!media?.getUserMedia) throw new Error('浏览器无法使用麦克风，请通过 HTTPS 或 localhost 访问。');
     const supported = media.getSupportedConstraints();
+    if (mode === 'enhanced' && !supported.noiseSuppression) throw new DenoiseError('native-ns');
     const constraints: MediaTrackConstraints = { channelCount: { ideal: 1 } };
-    if (this.settings.inputDevice) constraints.deviceId = { exact: this.settings.inputDevice };
-    for (const key of ['echoCancellation', 'noiseSuppression', 'autoGainControl'] as const) {
-      if (supported[key]) constraints[key] = { ideal: this.settings[key] };
+    const requested = { echoCancellation: settings.echoCancellation, autoGainControl: settings.autoGainControl,
+      noiseSuppression: mode === 'standard' && settings.noiseSuppression };
+    if (settings.inputDevice) constraints.deviceId = { exact: settings.inputDevice };
+    for (const key of audioEffects) {
+      if (supported[key]) constraints[key] = { ideal: requested[key] };
     }
-    const ctx = this.graph();
-    this.resume();
-    const input = await media.getUserMedia({ audio: constraints });
-    if (this.closed || current !== this.generation) {
-      input.getTracks().forEach(t => t.stop());
-      return;
+    if (mode === 'enhanced') constraints.noiseSuppression = { exact: false };
+    let input: MediaStream;
+    try { input = await media.getUserMedia({ audio: constraints }); }
+    catch (error) {
+      if (signal.aborted) return;
+      if (mode === 'enhanced') {
+        const constraint = error instanceof DOMException && error.name === 'OverconstrainedError';
+        throw new DenoiseError(constraint ? 'native-ns' : 'capture');
+      }
+      throw error;
     }
-    this.releaseInput();
+    let committed = false;
+    try {
+      if (signal.aborted) return;
+      const physicalTrack = input.getAudioTracks()[0];
+      const actual: MediaTrackSettings & { latency?: number } = physicalTrack.getSettings?.() ?? {};
+      const { sampleRate, channelCount, sampleSize, latency } = actual;
+      let capabilities: MediaTrackCapabilities = {};
+      try { capabilities = physicalTrack.getCapabilities?.() ?? {}; } catch { /* Older browsers may omit capabilities. */ }
+      if (mode === 'enhanced' && actual.noiseSuppression !== false) throw new DenoiseError('native-ns');
+      if (enhancer && !enhancer.healthy) throw new DenoiseError(enhancer.failureReason ?? 'runtime');
+      const effects = {} as NonNullable<AudioDiagnostics['effects']>;
+      for (const key of audioEffects) {
+        const values = capabilities[key];
+        const applied = actual[key];
+        effects[key] = { requested: requested[key], supported: Boolean(supported[key] &&
+          (!Array.isArray(values) || values.some(value => value === requested[key] || (requested[key] && typeof value === 'string')))),
+        applied: typeof applied === 'boolean' ? applied : typeof applied === 'string' ? true : undefined };
+      }
+      this.replaceInput(ctx, input, physicalTrack, enhancer);
+      committed = true;
+      this.processing = {
+        ...this.processing, mode, rnnoise: Boolean(enhancer), issue,
+        status: issue ? this.processing.status : mode === 'enhanced' ? 'active' : 'standard',
+        effects, track: { sampleRate, channelCount, sampleSize, latency },
+      };
+      this.applyMute();
+      this.changed();
+    } finally {
+      if (!committed) input.getTracks().forEach(t => t.stop());
+    }
+  }
+
+  private replaceInput(ctx: AudioContext, input: MediaStream, physicalTrack: MediaStreamTrack, enhancer?: DenoiseNode) {
+    const source = ctx.createMediaStreamSource(input);
+    const gain = ctx.createGain();
+    const analyser = ctx.createAnalyser();
+    this.destination ??= ctx.createMediaStreamDestination();
+    // Disconnect the previous input before connecting the new one to the shared outbound track.
+    this.releaseInput(enhancer);
     this.input = input;
-    const physicalTrack = input.getAudioTracks()[0];
     physicalTrack.onended = () => {
       this.applyMute();
       this.changed();
     };
-    this.source = ctx.createMediaStreamSource(input);
-    // Keep a stable outbound track across input-device changes.
-    this.destination ??= ctx.createMediaStreamDestination();
-    this.gain = ctx.createGain();
-    this.gain.gain.value = unit(this.settings.inputVolume);
-    this.analyser = ctx.createAnalyser();
-    this.analyser.fftSize = this.samples.length;
-    this.source.connect(this.gain);
-    this.gain.connect(this.analyser);
-    this.gain.connect(this.destination);
-    this.applyMute();
-    this.changed();
+    this.source = source;
+    this.gain = gain;
+    this.analyser = analyser;
+    this.enhancer = enhancer;
+    gain.gain.value = unit(this.settings.inputVolume);
+    analyser.fftSize = this.samples.length;
+    if (enhancer) {
+      source.connect(enhancer.node);
+      enhancer.node.connect(gain);
+    } else source.connect(gain);
+    gain.connect(analyser);
+    gain.connect(this.destination);
   }
 
   private applyMute() {
     const muted = this.muted;
-    if (muted) this.inputActivity.reset();
+    if (muted) this.resetInputMeter();
     const track = this.track;
     if (track) track.enabled = !muted;
     for (const t of this.input?.getTracks() ?? []) t.enabled = !muted;
@@ -206,8 +309,12 @@ export class RoomAudio {
     this.setDeafened(this.deafened);
     this.applyMute();
     if (this.context && previous.outputDevice !== settings.outputDevice) await this.selectOutput(settings.outputDevice);
-    if (this.ready && (['inputDevice', 'noiseSuppression', 'autoGainControl', 'echoCancellation'] as const)
-      .some(key => previous[key] !== settings[key])) await this.capture();
+    const modeChanged = previous.audioProcessingMode !== settings.audioProcessingMode;
+    const captureChanged = (['inputDevice', ...audioEffects] as const).some(key => previous[key] !== settings[key]);
+    if ((this.ready || this.captureRequest) && (modeChanged || captureChanged)) {
+      const retry = modeChanged || this.processing.status === 'loading' || !this.processing.issue;
+      await this.capture(retry ? settings.audioProcessingMode : 'standard', retry ? undefined : this.processing.issue);
+    }
   }
 
   attach(id: string, track: MediaStreamTrack) {
@@ -239,20 +346,29 @@ export class RoomAudio {
     remote.element.srcObject = null;
     this.remotes.delete(id);
   }
-  private releaseInput() {
+  private resetInputMeter() {
     this.inputActivity.reset();
+    this.processing.rms = this.processing.peak = 0;
+    this.processing.clipping = false;
+  }
+  private releaseInput(reuse?: DenoiseNode) {
+    this.resetInputMeter();
     this.source?.disconnect();
     this.gain?.disconnect();
     this.analyser?.disconnect();
+    if (this.enhancer === reuse) reuse?.node.disconnect();
+    else this.enhancer?.dispose();
+    this.enhancer = undefined;
     for (const track of this.input?.getTracks() ?? []) {
       track.onended = null;
       track.stop();
     }
+    this.input = this.source = this.gain = this.analyser = undefined;
   }
   close(withLeaveSound = false) {
     const leaveSoundMs = withLeaveSound ? this.playMembershipSound('leave') : 0;
     this.closed = true;
-    this.generation++;
+    this.captureRequest?.abort();
     this.releaseInput();
     this.destination?.stream.getTracks().forEach(t => t.stop());
     for (const id of this.remotes.keys()) this.detach(id);

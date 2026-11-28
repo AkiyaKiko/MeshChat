@@ -1,38 +1,23 @@
 import { useI18n } from "../i18n";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AudioLines, Bell, Mic, Network, ShieldCheck } from "lucide-react";
 import type { MeshChat } from "../state/useMeshChat";
-import { voiceThreshold, type MeshSettings } from "../rtc/types";
+import type { AudioProcessingMode, MeshSettings } from "../rtc/types";
 import { signalRms } from "../rtc/voiceActivity";
 import { customTurnServer } from "../rtc/turn";
 import { desktopPermission, requestDesktopPermission } from "../state/notifications";
 import type { SettingsTab } from "./Lobby";
 import { policyName } from "./connectionLabels";
 import { Button } from "./ui/Button";
+import { AudioProcessing } from "./AudioProcessing";
 
-function Toggle({ label, checked, change }: { label: string; checked: boolean; change(v: boolean): void }) {
-  return <label className="toggle-line"><span>{label}</span><input type="checkbox" role="switch" checked={checked} onChange={e => change(e.target.checked)} /></label>;
+function Toggle({ label, checked, change, disabled }: { label: string; checked: boolean; change(v: boolean): void; disabled?: boolean }) {
+  return <label className="toggle-line"><span>{label}</span><input type="checkbox" role="switch" disabled={disabled} checked={checked} onChange={e => change(e.target.checked)} /></label>;
 }
 
 function Volume({ label, value, change }: { label: string; value: number; change(v: number): void }) {
   return <label className="range-row"><span>{label}<small>{Math.round(value * 100)}%</small></span>
     <input type="range" min="0" max="100" value={Math.round(value * 100)} onChange={e => change(Number(e.target.value) / 100)} /></label>;
-}
-
-function SpeakingThreshold({ value, change }: { value: number; change(value: number): void }) {
-  const { t } = useI18n();
-  const helpId = useId();
-  const label = t("语音触发阈值");
-  return <div className="form-stack">
-    <label className="range-row"><span>{label}<small>{value} dBFS</small></span>
-      <input type="range" aria-label={label} aria-describedby={helpId} aria-valuetext={value + " dBFS"}
-        min={voiceThreshold.min} max={voiceThreshold.max} step={voiceThreshold.step}
-        value={value} onChange={e => change(e.target.valueAsNumber)} />
-    </label>
-    <p className="form-note" id={helpId}>{t("降低阈值更容易检测到轻声。提高阈值可减少背景噪声触发。此设置仅影响成员高亮和排序。")}</p>
-    <div><Button type="button" variant="secondary" size="small" disabled={value === voiceThreshold.defaultValue}
-      onClick={() => change(voiceThreshold.defaultValue)}>{t("恢复默认阈值")}</Button></div>
-  </div>;
 }
 
 const permissionLabel = {
@@ -150,6 +135,14 @@ export function Settings({ app, initialTab, onDone }: { app: MeshChat; initialTa
     return () => { mounted.current = false; navigator.mediaDevices?.removeEventListener("devicechange", refreshDevices); };
   }, [refreshDevices]);
   const edit = <K extends keyof MeshSettings>(key: K, value: MeshSettings[K]) => setDraft(s => ({ ...s, [key]: value }));
+  async function changeAudioMode(audioProcessingMode: AudioProcessingMode) {
+    edit("audioProcessingMode", audioProcessingMode);
+    app.clearError();
+    setWorking(true);
+    try { await app.updateSettings({ ...app.settings, audioProcessingMode }); }
+    catch { /* The surrounding settings dialog shows the capture error. */ }
+    finally { if (mounted.current) setWorking(false); }
+  }
   function validateTurn() {
     try { customTurnServer(draft); return true; }
     catch (cause) { setFeedback(cause instanceof Error ? cause.message : "TURN 服务测试失败。"); return false; }
@@ -164,14 +157,16 @@ export function Settings({ app, initialTab, onDone }: { app: MeshChat; initialTa
           <label>{t("输出设备")}<select disabled={!canSelectOutput} value={draft.outputDevice} onChange={e => edit("outputDevice", e.target.value)}><option value="">{canSelectOutput ? t("系统默认") : t("由系统控制")}</option>{deviceOptions("audiooutput")}</select></label></div>
         <InputTest app={app} options={draft} onDevices={refreshDevices} />
         <div className="field-pair"><Volume label={t("输入音量")} value={draft.inputVolume} change={v => edit("inputVolume", v)} /><Volume label={t("输出音量")} value={draft.outputVolume} change={v => edit("outputVolume", v)} /></div>
-        <SpeakingThreshold value={draft.speakingThresholdDbfs} change={value => {
-          edit("speakingThresholdDbfs", value);
-          app.setSpeakingThreshold(value);
-        }} />
+        <AudioProcessing mode={draft.audioProcessingMode} audio={app.mesh ? app.media.audio : undefined}
+          busy={working} change={value => void changeAudioMode(value)} />
         <div className="toggle-group">{([
           ["echoCancellation", t("回声消除")], ["noiseSuppression", t("噪声抑制")], ["autoGainControl", t("自动增益")],
           ["pushToTalk", t("按住说话（空格键）")], ["membershipSounds", t("成员进出提示音")],
-        ] as const).map(([key, label]) => <Toggle key={key} label={label} checked={draft[key]} change={value => edit(key, value)} />)}</div>
+        ] as const).map(([key, label]) => {
+          const enhancedNS = key === "noiseSuppression" && draft.audioProcessingMode === "enhanced";
+          return <Toggle key={key} label={enhancedNS ? t("原生降噪（由 RNNoise 代替）") : label}
+            checked={!enhancedNS && draft[key]} disabled={enhancedNS} change={value => edit(key, value)} />;
+        })}</div>
         <label>{t("语音码率")}<select value={draft.bitrate} onChange={e => edit("bitrate", e.target.value as MeshSettings["bitrate"])}>{Object.entries({adaptive:t("自适应"),economy:t("经济 · 16 Kbps"),standard:t("标准 · 24 Kbps"),clear:t("清晰 · 32 Kbps"),high:t("高质量 · 48 Kbps"),custom:t("自定义")}).map(([k,v]) => <option key={k} value={k}>{v}</option>)}</select></label>
         {draft.bitrate === "custom" && <label>{t("目标码率（16–64 Kbps）")}<input type="number" min={16} max={64} required value={draft.customKbps || ""} onChange={e => edit("customKbps", e.target.valueAsNumber || 0)} /></label>}
       </>}

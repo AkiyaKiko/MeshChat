@@ -4,10 +4,23 @@ export type Signal = {
   relay?: 'request' | 'accept' | 'decline';
 };
 
-export const voiceThreshold = { min: -60, max: -20, step: 1, defaultValue: -38 } as const;
+export type AudioProcessingMode = 'standard' | 'enhanced';
+export type AudioProcessingIssue = 'worklet-unsupported' | 'sample-rate' | 'wasm' | 'model' | 'worklet' |
+  'initialization' | 'native-ns' | 'capture' | 'runtime' | 'buffer' | 'output';
+export const audioEffects = ['echoCancellation', 'noiseSuppression', 'autoGainControl'] as const;
+export type AudioEffect = typeof audioEffects[number];
 
-export function isVoiceThreshold(value: number) {
-  return Number.isInteger(value) && value >= voiceThreshold.min && value <= voiceThreshold.max;
+export interface AudioDiagnostics {
+  mode: AudioProcessingMode;
+  status: 'standard' | 'loading' | 'active' | 'unavailable' | 'fallback';
+  issue?: AudioProcessingIssue;
+  rnnoise: boolean;
+  sampleRate?: number;
+  effects?: Record<AudioEffect, { requested: boolean; supported: boolean; applied?: boolean }>;
+  track?: Pick<MediaTrackSettings, 'channelCount' | 'sampleRate' | 'sampleSize'> & { latency?: number };
+  rms: number;
+  peak: number;
+  clipping: boolean;
 }
 
 export interface MeshSettings {
@@ -19,7 +32,7 @@ export interface MeshSettings {
   noiseSuppression: boolean;
   autoGainControl: boolean;
   pushToTalk: boolean;
-  speakingThresholdDbfs: number;
+  audioProcessingMode: AudioProcessingMode;
   membershipSounds: boolean;
   messageSoundEnabled: boolean;
   inAppNotificationsEnabled: boolean;
@@ -38,7 +51,7 @@ export const defaultSettings: MeshSettings = {
   inputDevice: '', outputDevice: '', inputVolume: 1, outputVolume: 1,
   echoCancellation: true, noiseSuppression: true, autoGainControl: true,
   pushToTalk: false, membershipSounds: true, bitrate: 'adaptive', customKbps: 32,
-  speakingThresholdDbfs: voiceThreshold.defaultValue,
+  audioProcessingMode: 'standard',
   messageSoundEnabled: true, inAppNotificationsEnabled: true,
   desktopNotificationsEnabled: false, silentDesktopNotifications: true,
   relayPolicy: 'ask', turnUrl: '',
@@ -84,6 +97,7 @@ export interface MeshSnapshot {
   peers: Record<string, PeerStats>;
   inputLevel: number;
   selfSpeaking: boolean;
+  audio: AudioDiagnostics;
   muted: boolean;
   deafened: boolean;
   micReady: boolean;
@@ -94,6 +108,7 @@ export interface MeshSnapshot {
 export const emptySnapshot: MeshSnapshot = {
   messages: [], typingUsers: [], peers: {}, inputLevel: 0, muted: true, deafened: false,
   selfSpeaking: false,
+  audio: { mode: 'standard', status: 'standard', rnnoise: false, rms: 0, peak: 0, clipping: false },
   micReady: false, relayRequests: [], syncing: false,
 };
 

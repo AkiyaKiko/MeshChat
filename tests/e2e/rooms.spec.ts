@@ -145,17 +145,30 @@ async function joinInBrowser(browser: Browser, link: string, name: string) {
   return page;
 }
 
-test("live speaking threshold changes highlights without rebuilding the audio connection", async ({ page: alice, browser }) => {
+test("Standard and Enhanced share the live audio track and recover from processor errors", async ({ page: alice, browser }) => {
+  const modelRequests: string[] = [];
+  alice.on("request", request => { if (request.resourceType() === "fetch" && new URL(request.url()).pathname.endsWith(".bin")) modelRequests.push(request.url()); });
   await alice.addInitScript(() => {
-    const state = { captures: 0, contexts: 0, peers: [] as RTCPeerConnection[], iceRestarts: 0, sockets: 0 };
-    Object.assign(window, { voiceTest: state });
-    // About -42 dBFS at each analyser, with the real audio graph and transport still running.
-    AnalyserNode.prototype.getFloatTimeDomainData = samples => { samples.fill(0.008); };
+    const state = { captures: [] as MediaTrackConstraints[], peers: [] as RTCPeerConnection[], processor: undefined as AudioWorkletNode | undefined,
+      contexts: 0, worklets: 0, iceRestarts: 0, negotiations: 0, sockets: 0 };
+    Object.assign(window, { denoiseTest: state });
     window.AudioContext = class extends AudioContext {
       constructor(options?: AudioContextOptions) { super(options); state.contexts++; }
     };
+    window.AudioWorkletNode = class extends AudioWorkletNode {
+      constructor(context: BaseAudioContext, name: string, options?: AudioWorkletNodeOptions) {
+        super(context, name, options);
+        if (name !== "meshchat-rnnoise") return;
+        state.processor = this;
+        state.worklets++;
+      }
+    };
     window.RTCPeerConnection = class extends RTCPeerConnection {
-      constructor(config?: RTCConfiguration) { super(config); state.peers.push(this); }
+      constructor(config?: RTCConfiguration) {
+        super(config);
+        state.peers.push(this);
+        this.addEventListener("negotiationneeded", () => state.negotiations++);
+      }
       restartIce() { state.iceRestarts++; super.restartIce(); }
     };
     window.WebSocket = class extends WebSocket {
@@ -165,52 +178,91 @@ test("live speaking threshold changes highlights without rebuilding the audio co
       }
     };
     const capture = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-    navigator.mediaDevices.getUserMedia = constraints => { state.captures++; return capture(constraints); };
+    navigator.mediaDevices.getUserMedia = constraints => {
+      state.captures.push(constraints?.audio as MediaTrackConstraints);
+      return capture(constraints);
+    };
   });
-  const link = await createInBrowser(alice, "语音阈值测试");
+  const link = await createInBrowser(alice, "音频模式测试");
   const bob = await joinInBrowser(browser, link, "Bob");
   try {
     await expect(alice.getByText("已连接 1 人")).toBeVisible();
-    const transmission = () => alice.evaluate(() => {
-      const { peers, ...state } = (window as unknown as { voiceTest: {
-        peers: RTCPeerConnection[]; captures: number; contexts: number; iceRestarts: number; sockets: number;
-      } }).voiceTest;
+    const evidence = () => alice.evaluate(() => {
+      const { peers, captures, contexts, worklets, iceRestarts, negotiations, sockets } = (window as unknown as { denoiseTest: {
+        captures: MediaTrackConstraints[]; peers: RTCPeerConnection[]; processor?: AudioWorkletNode;
+        contexts: number; worklets: number; iceRestarts: number; negotiations: number; sockets: number;
+      } }).denoiseTest;
       const track = peers[0]?.getSenders().find(sender => sender.track?.kind === "audio")?.track;
-      return { ...state, peers: peers.length, trackId: track?.id, enabled: track?.enabled };
+      return { captures, contexts, worklets, iceRestarts, negotiations, sockets,
+        peers: peers.length, trackId: track?.id, enabled: track?.enabled };
     });
-    await expect.poll(async () => (await transmission()).enabled).toBe(true);
-    const baseline = await transmission();
-    expect(baseline).toMatchObject({ captures: 1, contexts: 1, peers: 1, sockets: 1, iceRestarts: 0, enabled: true });
-
-    const ownCard = alice.locator(".member-card").filter({ hasText: "Alice" });
-    const remoteCard = alice.locator(".member-card").filter({ hasText: "Bob" });
-    await expect(ownCard).not.toHaveClass(/\bspeaking\b/);
-    await expect(remoteCard).not.toHaveClass(/\bspeaking\b/);
-
+    await expect.poll(async () => (await evidence()).enabled).toBe(true);
+    const before = await evidence();
+    expect(before).toMatchObject({ contexts: 1, worklets: 0, peers: 1, sockets: 1, iceRestarts: 0 });
+    expect(before.captures[0]).toMatchObject({ noiseSuppression: { ideal: true }, echoCancellation: { ideal: true }, autoGainControl: { ideal: true } });
+    expect(modelRequests).toHaveLength(0);
+    await send(bob, "模式切换前的聊天");
+    await expect(alice.getByRole("log")).toContainText("模式切换前的聊天");
     await alice.getByRole("button", { name: "音频设置", exact: true }).click();
-    const slider = alice.getByRole("slider", { name: "语音触发阈值", exact: true });
-    await expect(slider).toHaveValue("-38");
-    await expect(slider).toHaveAttribute("min", "-60");
-    await expect(slider).toHaveAttribute("max", "-20");
-    await expect(slider).toHaveAttribute("step", "1");
-    await expect(slider).toHaveAttribute("aria-valuetext", "-38 dBFS");
-    await slider.press("Home");
-    await expect(slider).toHaveValue("-60");
-    await expect(ownCard).toHaveClass(/\bspeaking\b/);
-    await expect(remoteCard).toHaveClass(/\bspeaking\b/);
-    await slider.press("End");
-    await expect(slider).toHaveValue("-20");
-    await expect(ownCard).not.toHaveClass(/\bspeaking\b/);
-    await expect(remoteCard).not.toHaveClass(/\bspeaking\b/);
+    const mode = alice.getByLabel("音频处理模式");
+    await expect(mode).toHaveValue("standard");
+    await mode.selectOption("enhanced");
+    await expect(alice.getByText("增强降噪已运行")).toBeVisible({ timeout: 18_000 });
+    await expect(alice.getByRole("switch", { name: /原生降噪/ })).toBeDisabled();
+    const ns = alice.locator("dl").filter({ hasText: "AudioContext 采样率" }).locator("div").filter({ hasText: "噪声抑制" });
+    await expect(ns.locator("dd")).toContainText(/^关闭/);
+    const enhanced = await evidence();
+    expect(enhanced.captures.at(-1)).toMatchObject({ noiseSuppression: { exact: false }, echoCancellation: { ideal: true }, autoGainControl: { ideal: true } });
+    expect(enhanced).toMatchObject({ trackId: before.trackId, peers: 1, contexts: 1, sockets: 1,
+      negotiations: before.negotiations, iceRestarts: 0, worklets: 1, enabled: true });
+    expect(modelRequests).toHaveLength(1);
+    expect(new URL(modelRequests[0]).origin).toBe(new URL(link).origin);
+
+    await mode.selectOption("standard");
+    await expect(alice.getByText("标准音频处理")).toBeVisible();
+    await expect(ns.locator("dd")).toContainText(/^开启/);
+    await mode.selectOption("enhanced");
+    await expect(alice.getByText("增强降噪已运行")).toBeVisible();
+    expect(modelRequests).toHaveLength(1);
+    await alice.evaluate(() => {
+      (window as unknown as { denoiseTest: { processor: AudioWorkletNode } }).denoiseTest.processor.dispatchEvent(new Event("processorerror"));
+    });
+    await expect(alice.getByText("RNNoise 音频处理器停止运行。")).toBeVisible();
+    await expect(ns.locator("dd")).toContainText(/^开启/);
+    await expect.poll(async () => (await evidence()).enabled).toBe(true);
+    expect(await evidence()).toMatchObject({ trackId: before.trackId, peers: 1, contexts: 1, sockets: 1,
+      negotiations: before.negotiations, iceRestarts: 0, worklets: 2, enabled: true });
     await alice.getByRole("button", { name: "关闭设置", exact: true }).click();
-    await alice.getByRole("button", { name: "音频设置", exact: true }).click();
-    await expect(slider).toHaveValue("-20");
-    await alice.getByRole("button", { name: "恢复默认阈值", exact: true }).click();
-    await expect(slider).toHaveValue("-38");
-    await alice.getByRole("button", { name: "关闭设置", exact: true }).click();
-    expect(await transmission()).toEqual(baseline);
-    expect(await alice.evaluate(() => JSON.parse(localStorage.getItem("meshchat.settings.v1")!).speakingThresholdDbfs)).toBe(-38);
+    await expect(alice.getByRole("log")).toContainText("模式切换前的聊天");
+    await send(alice, "回退后继续通信");
+    await expect(bob.getByRole("log")).toContainText("回退后继续通信");
   } finally { await bob.context().close(); }
+});
+
+test("missing AudioWorklet falls back without requesting model weights", async ({ page }) => {
+  await page.addInitScript(() => { Object.defineProperty(window, "AudioWorkletNode", { value: undefined }); });
+  const models: string[] = [];
+  page.on("request", request => { if (request.resourceType() === "fetch" && new URL(request.url()).pathname.endsWith(".bin")) models.push(request.url()); });
+  await createInBrowser(page, "兼容模式测试");
+  await page.getByRole("button", { name: "音频设置", exact: true }).click();
+  await page.getByLabel("音频处理模式").selectOption("enhanced");
+  await expect(page.getByText("浏览器不支持 AudioWorklet。")).toBeVisible();
+  await expect(page.getByText("增强降噪不可用", { exact: false }).first()).toBeVisible();
+  expect(models).toEqual([]);
+});
+
+test("a 44.1 kHz context keeps Standard capture and rejects Enhanced", async ({ page }) => {
+  await page.addInitScript(() => {
+    window.AudioContext = class extends AudioContext {
+      constructor(options?: AudioContextOptions) { super({ ...options, sampleRate: 44100 }); }
+    };
+  });
+  await createInBrowser(page, "采样率兼容测试");
+  await page.getByRole("button", { name: "音频设置", exact: true }).click();
+  await page.getByLabel("音频处理模式").selectOption("enhanced");
+  await expect(page.getByText("浏览器无法提供 48 kHz AudioContext。")).toBeVisible();
+  await expect(page.getByText("44100 Hz", { exact: true }).first()).toBeVisible();
+  await expect(page.getByRole("definition").filter({ hasText: /^标准$/ })).toHaveCount(1);
 });
 
 test("lobby navigation preserves the live room, consumes updates and releases the composer", async ({ page: alice, browser, request }) => {

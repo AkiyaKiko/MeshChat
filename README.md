@@ -25,20 +25,34 @@ pnpm dev
 - 返回大厅、打开设置或使用浏览器前进和后退时，当前房间继续收发语音和文字。大厅里的房间卡片显示连接、在线人数和麦克风状态。点击“返回当前房间”即可继续，点击房间里的“离开房间”才会退出。
 - 在“偏好设置 → 通知”可分别控制消息声音、页面内通知、系统通知和系统通知静默。离开房间页面时，远端新消息可在大厅提示。标签页隐藏时优先使用已授权的系统通知。权限只在点击“启用系统通知”后请求。系统通知需要页面保持打开，浏览器关闭后目前没有 Push 通知。
 - 聊天框上方显示正在输入的成员。说话人优先排序，弱连接会在头像卡片上显示图标和文字。这些显示都在浏览器内完成。
-- “偏好设置 → 音频”的语音触发阈值默认是 −38 dBFS，可在 −60 至 −20 dBFS 之间按 1 dB 调整，拖动即生效。降低阈值可以检测更轻的声音。这项设置只影响说话高亮和排序。
+- “偏好设置 → 音频”提供两种处理模式。默认的 Standard 使用浏览器原生回声消除、降噪和自动增益。Enhanced 在关闭原生降噪后，通过本站提供的 RNNoise 模型在浏览器内处理麦克风。回声消除和自动增益仍可单独设置。
+- Enhanced 需要兼容的 AudioWorklet、WebAssembly SIMD 和 48 kHz 音频上下文，也需要浏览器确认原生降噪已关闭。首次使用加载约 3.5 MB 的模型，处理延迟约 30 ms。不可用或运行出错时会显示原因，并恢复 Standard。
+- RNNoise 在本机处理音频，不上传原始音频。说话高亮和排序由本地检测驱动。第三方声明随应用分发。 [许可证](public/licenses/audio-neural-denoise-LICENSE.txt) · [版权声明](public/licenses/audio-neural-denoise-NOTICE.txt)
 
-## 检查
+## 开发命令
+
+| 命令 | 用途 |
+| --- | --- |
+| `pnpm dev` | 在 5173 启动本地 Vite 和 Worker |
+| `pnpm run build` | 检查 TypeScript 并生成前端与 Worker 产物 |
+| `pnpm run preview` | 构建并本地预览生产产物 |
+| `pnpm cf-typegen` | 根据仓库的 `wrangler.json` 更新 Worker 类型。修改绑定后运行 |
+| `pnpm check` | 检查 Worker 类型是否最新，构建并执行 Wrangler 部署预检 |
+| `pnpm lint` | 检查源码、测试和构建配置 |
+| `pnpm test` | 运行 Vitest 单元测试 |
+| `pnpm test:e2e` | 运行 Playwright 端到端测试 |
+| `pnpm test:audio` | 对已构建的 RNNoise Worklet 运行离线音频基准 |
+
+首次运行端到端测试时安装 Chromium。
 
 ```sh
-pnpm cf-typegen
-pnpm lint
-pnpm test
-pnpm check
 pnpm exec playwright install chromium
 pnpm test:e2e
 ```
 
-`pnpm check` 运行 TypeScript、Vite 构建和 Wrangler Dry Run。Playwright 用隔离的浏览器会话和虚拟麦克风检查房间管理、重连、语音和聊天。设置 `PLAYWRIGHT_CHANNEL=chrome` 可复用已安装的 Chrome。
+Playwright 自行启动和关闭本地服务，运行前需释放 5173。测试使用隔离的浏览器会话和虚拟麦克风。设置 `PLAYWRIGHT_CHANNEL=chrome` 可使用已安装的 Chrome。
+
+在 `pnpm run build` 或 `pnpm check` 完成后运行 `pnpm test:audio`，比较纯人声、混入风扇声或键盘声、纯背景声及数字静音的本地输出。
 
 要在本地运行实际 TURN 中继用例，启动你自己的测试 TURN 服务，将 `PLAYWRIGHT_TURN_URL`、`PLAYWRIGHT_TURN_USERNAME` 和 `PLAYWRIGHT_TURN_PASSWORD` 传给 Playwright。CI 在 runner 上临时启动 Pion TURN 来运行该用例。
 
@@ -50,7 +64,7 @@ pnpm test:e2e
 
 ```sh
 pnpm exec wrangler login
-pnpm deploy
+pnpm run deploy
 ```
 
 部署会自动应用 Wrangler 中尚未应用的迁移。已有环境保留原 `v1`，`v2` 只移除旧的会话对象类，房间对象命名空间继续使用。旧版人员需重新加入才能取得新凭证。 [Cloudflare 迁移文档](https://developers.cloudflare.com/durable-objects/reference/durable-object-class-migrations-legacy/)
@@ -64,4 +78,4 @@ pnpm deploy
 | `src/client/rtc/` | WebRTC、语音、文字和连接诊断 |
 | `src/client/i18n/` | 简体中文、English、日本語 |
 | `src/worker/` | Hono 路由和房间 Durable Object |
-| `tests/` | Vitest 单元测试和 Playwright 端到端测试 |
+| `tests/` | Vitest 单元测试、Playwright 端到端测试和离线音频基准 |

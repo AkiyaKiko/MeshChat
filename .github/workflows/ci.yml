@@ -48,7 +48,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm test
-      - name: TypeScript, Vite and Wrangler dry run
+      - name: Check Worker types, build and validate deployment
         run: pnpm check
       - run: pnpm exec playwright install --with-deps chromium
       - name: Run Playwright with a local TURN server
@@ -63,4 +63,3 @@ jobs:
           turn_pid=$!
           trap 'kill "$turn_pid" 2>/dev/null || true' EXIT
           PLAYWRIGHT_TURN_URL="turn:$relay_ip:3479" pnpm test:e2e
-      - run: pnpm build

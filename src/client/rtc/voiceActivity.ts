@@ -2,6 +2,7 @@ export const DBFS_FLOOR = -120;
 const ATTACK_MS = 200;
 const RELEASE_MS = 400;
 const RELEASE_OFFSET_DB = 3;
+const SPEECH_DBFS = -38;
 
 export function signalRms(samples: Float32Array): number {
   if (!samples.length) return 0;
@@ -19,18 +20,13 @@ export function rmsToDbfs(rms: number): number {
 
 export class VoiceActivityDetector {
   private active = false;
-  private threshold?: number;
   private pendingSince?: number;
 
   get speaking() { return this.active; }
 
-  update(dbfs: number, threshold: number, now: number): boolean {
-    if (threshold !== this.threshold) {
-      this.threshold = threshold;
-      this.pendingSince = undefined;
-    }
+  update(dbfs: number, now: number): boolean {
     const level = Number.isFinite(dbfs) ? dbfs : DBFS_FLOOR;
-    const shouldTransition = this.active ? level < threshold - RELEASE_OFFSET_DB : level >= threshold;
+    const shouldTransition = this.active ? level < SPEECH_DBFS - RELEASE_OFFSET_DB : level >= SPEECH_DBFS;
     if (!shouldTransition) {
       this.pendingSince = undefined;
     } else {

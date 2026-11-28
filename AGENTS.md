@@ -13,15 +13,15 @@ For all limits and quotas, retrieve from the product's `/platform/limits/` page.
 
 | Command | Purpose |
 |---------|---------|
-| `npx wrangler dev` | Local development |
-| `npx wrangler deploy` | Deploy to Cloudflare |
-| `npx wrangler types` | Generate TypeScript types |
+| `pnpm dev` | Local development |
+| `pnpm run deploy` | Build and deploy to Cloudflare |
+| `pnpm cf-typegen` | Generate Worker and binding types |
 
-Run `wrangler types` after changing bindings in wrangler.jsonc.
+Run `pnpm cf-typegen` after changing bindings in `wrangler.json`.
 
 ## Local Explorer (Debugging & Inspection)
 
-When running `npx wrangler dev`, a Local Explorer API is available for inspecting and debugging local Workers, bindings, and storage state. The API base URL is printed in the terminal when the dev server starts.
+When running `pnpm exec wrangler dev`, a Local Explorer API is available for inspecting and debugging local Workers, bindings, and storage state. The API base URL is printed in the terminal when Wrangler starts.
 
 Key endpoints (relative to the dev server URL):
 

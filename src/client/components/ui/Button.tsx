@@ -9,6 +9,6 @@ type ButtonProps = ComponentProps<"button"> & {
 };
 
 export function Button({ variant = "primary", size = "normal", className, ...props }: ButtonProps) {
-  const classes = ["button inline-flex items-center justify-center gap-2", variants[variant], sizes[size], className];
+  const classes = ["button", variants[variant], sizes[size], className];
   return <button className={classes.filter(Boolean).join(" ")} {...props} />;
 }
