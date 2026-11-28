@@ -1,7 +1,7 @@
 import { RoomAudio } from './audio';
 import { RoomChat } from './chat';
-import { connectionRoute, initialStats, limitBitrate, sampleStats } from './diagnostics';
-import type { PreviousSample } from './diagnostics';
+import { assessQuality, connectionRoute, initialStats, isConnected, limitBitrate, sampleStats } from './diagnostics';
+import type { PreviousSample, QualityHistory } from './diagnostics';
 import { customTurnServer } from './turn';
 import type { MeshOptions, MeshSettings, PeerStats, Signal } from './types';
 export * from './types';
@@ -20,6 +20,7 @@ interface Peer {
   incoming: Promise<void>;
   stats: PeerStats;
   sample: PreviousSample;
+  quality: QualityHistory;
   polling: boolean;
   requestSent: boolean;
   requestReceived: boolean;
@@ -47,11 +48,11 @@ export class MeshTransport {
     this.settings = options.settings;
     this.username = options.username;
     this.audio = new RoomAudio(this.settings, () => this.publish());
-    this.chat = new RoomChat(options.roomId, options.selfId, () => this.publish(), options.onError);
+    this.chat = new RoomChat(options.roomId, options.selfId, () => this.publish(), options.onError, options.onMessage);
     this.chat.shareHistory = this.settings.shareHistory;
     this.levelTimer = window.setInterval(() => this.meter(), 180);
     this.statsTimer = window.setInterval(() => {
-      for (const p of this.peers.values()) void this.measure(p);
+      for (const p of this.peers.values()) void this.measure(p, true);
     }, 3000);
     window.addEventListener('online', this.reconnect);
   }
@@ -59,7 +60,7 @@ export class MeshTransport {
   private publish() {
     if (this.closed) return;
     this.options.onChange({
-      messages: this.chat.list, syncing: this.chat.syncing,
+      messages: this.chat.list, syncing: this.chat.syncing, typingUsers: this.chat.typingUsers,
       peers: Object.fromEntries([...this.peers].map(([id, p]) => [id, { ...p.stats,
         iceState: p.pc.iceConnectionState, connectionState: p.pc.connectionState, chatReady: this.chat.ready(id) }])),
       inputLevel: this.audio.muted ? 0 : this.level, micReady: this.audio.ready, muted: this.audio.muted,
@@ -77,13 +78,15 @@ export class MeshTransport {
     }
     if (changed) this.publish();
   }
-  private async measure(p: Peer) {
+  private async measure(p: Peer, periodic = false) {
     if (p.polling) return;
     p.polling = true;
     try {
-      const stats = await sampleStats(p.pc, p.sample);
-      if (!this.active(p)) return;
-      p.stats = { ...stats, speaking: p.stats.speaking };
+      const baseline = p.sample;
+      const stats = await sampleStats(p.pc, periodic ? baseline : {});
+      if (!this.active(p) || baseline !== p.sample) return;
+      if (periodic) assessQuality(p.quality, stats);
+      p.stats = { ...stats, quality: p.quality.quality, speaking: p.stats.speaking };
       this.publish();
       await limitBitrate(p.audio?.sender, this.settings, stats);
     } catch { /* An unnegotiated or closing sender can temporarily reject get/setParameters. */ }
@@ -97,6 +100,9 @@ export class MeshTransport {
   setPushActive(value: boolean) { this.audio.setPushActive(value); }
   setDeafened(value: boolean) { this.audio.setDeafened(value); }
   playMembershipSound(event: 'join' | 'leave') { this.audio.playMembershipSound(event); }
+  playMessageSound() { this.audio.playMessageSound(); }
+  setTyping(active: boolean) { this.chat.setTyping(active); }
+  peerVolume(id: string) { return this.audio.peerVolume(id); }
   setPeerVolume(id: string, value: number) { this.audio.setPeerVolume(id, value); }
   sendChat(text: string) { this.chat.send(text, this.username); }
   startMicrophone(): Promise<void> {
@@ -153,6 +159,7 @@ export class MeshTransport {
     const pc = new RTCPeerConnection(DIRECT);
     const p: Peer = { id, pc, polite: this.options.selfId > id, makingOffer: false, ignoreOffer: false,
       pendingCandidates: [], incoming: Promise.resolve(), stats: initialStats(pc), sample: {}, polling: false,
+      quality: { quality: 'unknown', weak: 0, normal: 0 },
       requestSent: false, requestReceived: false, prompt: false, authorized: false, declined: false, lastAttempt: 0 };
     this.peers.set(id, p);
     pc.onicecandidate = ({ candidate }) => {
@@ -244,6 +251,13 @@ export class MeshTransport {
     if (!this.active(p)) return;
     const pc = p.pc;
     p.stats.route = connectionRoute(pc);
+    p.stats.connectionState = pc.connectionState;
+    p.stats.iceState = pc.iceConnectionState;
+    if (!isConnected(p.stats)) {
+      p.stats.quality = assessQuality(p.quality, p.stats);
+      p.sample = {};
+      this.chat.clearTyping(p.id);
+    }
     if (!this.broken(p)) {
       clearTimeout(p.recovery);
       if (!p.requestReceived) p.prompt = false;

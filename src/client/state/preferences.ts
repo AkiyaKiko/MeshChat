@@ -3,7 +3,20 @@ import { defaultSettings, type MeshSettings } from '../rtc/types'
 import { membershipSchema, type Membership } from './protocol'
 
 const membershipKey = (roomId: string) => 'meshchat.member.' + roomId
+const activeRoomKey = 'meshchat.activeRoom'
 const settingsKey = 'meshchat.settings.v1'
+
+export function readActiveRoom(): string | null {
+  try { return sessionStorage.getItem(activeRoomKey) }
+  catch { return null }
+}
+
+export function saveActiveRoom(roomId: string | null) {
+  try {
+    if (roomId) sessionStorage.setItem(activeRoomKey, roomId)
+    else sessionStorage.removeItem(activeRoomKey)
+  } catch { /* The room can still run without storage. */ }
+}
 
 export function readMembership(roomId: string): Membership | null {
   try {
@@ -30,6 +43,8 @@ const persistedSettings = z.object({
   inputVolume: z.number().min(0).max(2), outputVolume: z.number().min(0).max(2),
   echoCancellation: z.boolean(), noiseSuppression: z.boolean(), autoGainControl: z.boolean(),
   pushToTalk: z.boolean(), membershipSounds: z.boolean(), shareHistory: z.boolean(),
+  messageSoundEnabled: z.boolean(), inAppNotificationsEnabled: z.boolean(),
+  desktopNotificationsEnabled: z.boolean(), silentDesktopNotifications: z.boolean(),
   bitrate: z.enum(['adaptive', 'economy', 'standard', 'clear', 'high', 'custom']),
   customKbps: z.number().min(16).max(64), relayPolicy: z.enum(['direct', 'ask', 'auto']),
 }).partial()

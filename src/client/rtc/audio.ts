@@ -144,12 +144,18 @@ export class RoomAudio {
   }
 
   playMembershipSound(event: keyof typeof membershipTones) {
+    return this.settings.membershipSounds ? this.playCue(membershipTones[event]) : 0;
+  }
+  playMessageSound() {
+    if (this.settings.messageSoundEnabled) this.playCue([880]);
+  }
+  private playCue(frequencies: number[]) {
     const { context, output } = this;
-    if (!this.settings.membershipSounds || this.deafened || !unit(this.settings.outputVolume) || !output || context?.state !== 'running') return 0;
+    if (this.deafened || !unit(this.settings.outputVolume) || !output || context?.state !== 'running') return 0;
     const start = Math.max(context.currentTime, this.nextCueAt);
     // Keep rapid room changes from queuing sounds long after they occurred.
     if (start - context.currentTime > 0.4) return 0;
-    for (const [index, frequency] of membershipTones[event].entries()) {
+    for (const [index, frequency] of frequencies.entries()) {
       const at = start + index * 0.105;
       const tone = context.createOscillator();
       const envelope = context.createGain();
@@ -163,9 +169,10 @@ export class RoomAudio {
       tone.start(at);
       tone.stop(at + 0.12);
     }
-    this.nextCueAt = start + 0.245;
+    this.nextCueAt = start + (frequencies.length - 1) * 0.105 + 0.14;
     return Math.ceil((this.nextCueAt - context.currentTime) * 1000);
   }
+  peerVolume(id: string) { return this.volumes.get(id) ?? 1; }
   setPeerVolume(id: string, value: number) {
     this.volumes.set(id, unit(value));
     const remote = this.remotes.get(id);

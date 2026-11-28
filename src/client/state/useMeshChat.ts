@@ -14,6 +14,7 @@ export function useMeshChat() {
   const state = useStore(client.store)
   return {
     ...state,
+    subscribeMessages: client.subscribeMessages,
     clearError: client.clearError,
     lookupRoom: client.lookupRoom, createRoom: client.createRoom, joinRoom: client.joinRoom,
     leaveRoom: client.leaveRoom, closeRoom: client.closeRoom, inviteLink: client.inviteLink,

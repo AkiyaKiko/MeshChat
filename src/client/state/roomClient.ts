@@ -2,8 +2,8 @@ import { QueryClient } from '@tanstack/react-query'
 import { createStore, type StoreApi } from 'zustand/vanilla'
 import { z } from 'zod'
 import { MeshTransport } from '../rtc'
-import { emptySnapshot, type MeshSettings, type MeshSnapshot } from '../rtc/types'
-import { readMembership, readSettings, saveMembership, saveSettings } from './preferences'
+import { emptySnapshot, type ChatMessage, type MeshSettings, type MeshSnapshot } from '../rtc/types'
+import { readActiveRoom, readMembership, readSettings, saveActiveRoom, saveMembership, saveSettings } from './preferences'
 import {
   admissionSchema, ApiError, parseRoomId, reconnectSchema, request, roomResponse,
   socketMessage, type Admission, type Member, type Membership, type RoomInfo,
@@ -25,6 +25,7 @@ export interface JoinRoomInput {
 interface ClientState {
   busy: boolean
   error: string | null
+  departedRoomId: string | null
   room: RoomInfo | null
   members: Member[]
   selfId: string | null
@@ -41,6 +42,13 @@ interface Connection {
   timer?: number
   attempt: number
   lastMuted?: boolean
+}
+
+export interface IncomingMessage {
+  room: RoomInfo
+  message: ChatMessage
+  settings: MeshSettings
+  playSound(): void
 }
 
 const expiredMessage = '房间成员凭证已失效，请重新加入。'
@@ -72,33 +80,26 @@ export class RoomClient {
   private requests = new AbortController()
   private expiryTimer?: number
   private query: QueryClient
+  private messageListeners = new Set<(event: IncomingMessage) => void>()
 
   constructor(query: QueryClient) {
     this.query = query
     this.store = createStore<ClientState>(() => ({
-      ...disconnected, busy: false, error: null, settings: readSettings(),
+      ...disconnected, busy: false, error: null, departedRoomId: null, settings: readSettings(),
     }))
   }
 
   start() {
     this.requests = new AbortController()
     try { sessionStorage.removeItem('meshchat.session.v1') } catch { /* Storage may be unavailable. */ }
-    window.addEventListener('popstate', this.onNavigation)
     window.addEventListener('pagehide', this.onPageHide)
     window.addEventListener('pageshow', this.onPageShow)
     void this.restore()
     return () => {
-      window.removeEventListener('popstate', this.onNavigation)
       window.removeEventListener('pagehide', this.onPageHide)
       window.removeEventListener('pageshow', this.onPageShow)
       this.requests.abort()
       this.disconnect()
-    }
-  }
-
-  private onNavigation = () => {
-    if (this.active && parseRoomId(location.pathname) !== this.active.id) {
-      void this.leave(false).catch(cause => this.report(cause))
     }
   }
 
@@ -115,20 +116,29 @@ export class RoomClient {
   }
 
   private async restore() {
-    const id = parseRoomId(location.pathname)
+    const savedId = readActiveRoom()
+    const id = savedId ?? parseRoomId(location.pathname)
     if (!id || this.active || this.store.getState().busy) return
     const membership = readMembership(id)
-    if (!membership) return
+    if (!membership) { saveActiveRoom(null); return }
     const signal = this.requests.signal
-    const stillHere = () => !signal.aborted && !this.active && parseRoomId(location.pathname) === id
+    const canRestore = () => !signal.aborted && !this.active && !this.store.getState().busy
     try {
       const resumed = reconnectSchema.parse(await request(roomPath(id) + '/reconnect', 'POST', membership.memberToken, undefined, signal))
-      if (stillHere() && !this.store.getState().busy) this.enter({ ...resumed, memberToken: membership.memberToken })
+      if (canRestore()) this.enter({ ...resumed, memberToken: membership.memberToken })
     } catch (cause) {
-      if (!stillHere()) return
-      if (cause instanceof ApiError && [401, 404].includes(cause.status)) saveMembership(id, null)
+      if (!canRestore()) return
+      if (cause instanceof ApiError && [401, 404].includes(cause.status)) {
+        saveMembership(id, null)
+        saveActiveRoom(null)
+      }
       else this.report(cause)
     }
+  }
+
+  subscribeMessages = (listener: (event: IncomingMessage) => void) => {
+    this.messageListeners.add(listener)
+    return () => { this.messageListeners.delete(listener) }
   }
 
   private async api(current: Connection, action: string, method: string, body?: unknown) {
@@ -177,14 +187,14 @@ export class RoomClient {
     if (this.active) throw new Error('请先离开当前房间。')
     const { maxMembers, ...values } = input
     const admission = await request('/api/rooms', 'POST', undefined, { ...values, maxParticipants: maxMembers }, this.requests.signal)
-    this.enter(admissionSchema.parse(admission))
+    return this.enter(admissionSchema.parse(admission))
   })
 
   joinRoom = (input: JoinRoomInput) => this.perform(async () => {
     if (this.active) throw new Error('请先离开当前房间。')
     const { roomId, ...values } = input
     const admission = await request(roomPath(validId(roomId)) + '/join', 'POST', undefined, values, this.requests.signal)
-    this.enter(admissionSchema.parse(admission))
+    return this.enter(admissionSchema.parse(admission))
   })
 
   private enter({ room, self, memberToken, expiresAt, ticket }: Admission) {
@@ -206,21 +216,31 @@ export class RoomClient {
           this.syncMute(current)
         },
         onError: error => { if (this.active === current) this.store.setState({ error }) },
+        onMessage: message => {
+          const { room, members, settings, mesh } = this.store.getState()
+          if (current !== this.active || !room || !mesh) return
+          const sender = members.find(member => member.participantId === message.senderId)
+          if (!sender) return
+          const event: IncomingMessage = { room, message: { ...message, username: sender.username },
+            settings, playSound: () => mesh.playMessageSound() }
+          for (const listener of this.messageListeners) listener(event)
+        },
       })
       this.store.setState({
-        room, members: [self], selfId: self.participantId, mesh, status: 'connecting', media: emptySnapshot,
+        room, members: [self], selfId: self.participantId, mesh, status: 'connecting', media: emptySnapshot, departedRoomId: null,
       })
       this.openSocket(current, ticket)
       saveMembership(room.id, membership)
+      saveActiveRoom(room.id)
       this.expiryTimer = window.setTimeout(() => {
         if (this.active === current) this.ended(expiredMessage)
       }, Math.max(0, expiresAt - Date.now()))
-      const path = '/room/' + room.id
-      if (location.pathname !== path) history.pushState(null, '', path)
       void mesh.startMicrophone().catch(cause => { if (this.active === current) this.report(cause) })
+      return room.id
     } catch (cause) {
       this.disconnect()
       saveMembership(room.id, null)
+      saveActiveRoom(null)
       void this.api(current, '/leave', 'POST').catch(() => {})
       throw cause
     }
@@ -280,6 +300,7 @@ export class RoomClient {
       }
       if (reasons[code]) { this.ended(reasons[code]); return }
       this.store.setState({ status: 'reconnecting' })
+      this.store.getState().mesh?.setTyping(false)
       this.store.getState().mesh?.setPeers([])
       this.retry(current)
     }
@@ -311,7 +332,7 @@ export class RoomClient {
     }
   }
 
-  private disconnect(withLeaveSound = false) {
+  private disconnect(withLeaveSound = false, membershipEnded = false) {
     const current = this.active
     this.active = undefined
     if (!current) return
@@ -323,32 +344,26 @@ export class RoomClient {
       socket.close()
     }
     this.store.getState().mesh?.close(withLeaveSound)
-    this.store.setState(disconnected)
+    this.store.setState(membershipEnded ? { ...disconnected, departedRoomId: current.id } : disconnected)
     this.query.removeQueries({ queryKey: ['room', current.id] })
-  }
-
-  private home() {
-    if (location.pathname !== '/') history.replaceState(null, '', '/')
   }
 
   private ended(error: string) {
     if (this.active) saveMembership(this.active.id, null)
-    this.disconnect()
-    this.home()
+    saveActiveRoom(null)
+    this.disconnect(false, true)
     this.store.setState({ error })
   }
 
-  private async leave(navigate: boolean) {
+  leaveRoom = () => this.perform(async () => {
     const current = this.active
-    this.disconnect(Boolean(current))
-    if (navigate) this.home()
+    this.disconnect(Boolean(current), true)
     if (current) {
       saveMembership(current.id, null)
+      saveActiveRoom(null)
       await this.api(current, '/leave', 'POST')
     }
-  }
-
-  leaveRoom = () => this.perform(() => this.leave(true))
+  })
 
   private command(command: object) {
     const socket = this.active?.socket
@@ -375,8 +390,10 @@ export class RoomClient {
     const current = this.active
     await this.api(current, '', 'DELETE')
     saveMembership(current.id, null)
-    if (current === this.active) this.disconnect()
-    this.home()
+    if (current === this.active) {
+      saveActiveRoom(null)
+      this.disconnect(false, true)
+    }
     this.clearError()
   })
 

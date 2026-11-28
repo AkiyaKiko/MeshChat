@@ -34,6 +34,7 @@
   --danger-bg: #fff3ef;
   --danger-hover: #ffe4dc;
   --danger-line: #eddbd5;
+  --warning: #8b540e;
   --backdrop: #192c2588;
   --dialog-shadow: #1b2d2840;
   --lime: #c5f683;
@@ -67,6 +68,7 @@
   --danger-bg: #3c2523;
   --danger-hover: #50312d;
   --danger-line: #74504a;
+  --warning: #f5bc6c;
   --backdrop: #060d09ae;
   --dialog-shadow: #050907a6;
 }

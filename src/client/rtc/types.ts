@@ -14,6 +14,10 @@ export interface MeshSettings {
   autoGainControl: boolean;
   pushToTalk: boolean;
   membershipSounds: boolean;
+  messageSoundEnabled: boolean;
+  inAppNotificationsEnabled: boolean;
+  desktopNotificationsEnabled: boolean;
+  silentDesktopNotifications: boolean;
   bitrate: 'adaptive' | 'economy' | 'standard' | 'clear' | 'high' | 'custom';
   customKbps: number;
   relayPolicy: 'direct' | 'ask' | 'auto';
@@ -27,6 +31,8 @@ export const defaultSettings: MeshSettings = {
   inputDevice: '', outputDevice: '', inputVolume: 1, outputVolume: 1,
   echoCancellation: true, noiseSuppression: true, autoGainControl: true,
   pushToTalk: false, membershipSounds: true, bitrate: 'adaptive', customKbps: 32,
+  messageSoundEnabled: true, inAppNotificationsEnabled: true,
+  desktopNotificationsEnabled: false, silentDesktopNotifications: true,
   relayPolicy: 'ask', turnUrl: '',
   turnUsername: '', turnPassword: '', shareHistory: true,
 };
@@ -44,6 +50,7 @@ export interface ChatMessage {
 }
 
 export interface PeerStats {
+  quality: 'unknown' | 'good' | 'weak';
   route: 'IPv4 Direct' | 'IPv6 Direct' | 'TURN Relay' | 'Connecting' | 'Reconnecting' | 'Failed' | 'Unknown';
   iceState: RTCIceConnectionState;
   connectionState: RTCPeerConnectionState;
@@ -65,6 +72,7 @@ export interface PeerStats {
 
 export interface MeshSnapshot {
   messages: ChatMessage[];
+  typingUsers: string[];
   peers: Record<string, PeerStats>;
   inputLevel: number;
   muted: boolean;
@@ -75,7 +83,7 @@ export interface MeshSnapshot {
 }
 
 export const emptySnapshot: MeshSnapshot = {
-  messages: [], peers: {}, inputLevel: 0, muted: true, deafened: false,
+  messages: [], typingUsers: [], peers: {}, inputLevel: 0, muted: true, deafened: false,
   micReady: false, relayRequests: [], syncing: false,
 };
 
@@ -86,5 +94,6 @@ export interface MeshOptions {
   settings: MeshSettings;
   sendSignal: (to: string, signal: Signal) => void;
   onChange: (snapshot: MeshSnapshot) => void;
+  onMessage: (message: ChatMessage) => void;
   onError: (message: string) => void;
 }

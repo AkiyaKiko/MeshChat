@@ -127,6 +127,172 @@ async function create(request: APIRequestContext, password?: string) {
   return result.json();
 }
 
+async function createInBrowser(page: Page, name: string) {
+  await page.goto("/");
+  await page.getByRole("button", { name: "创建房间", exact: true }).click();
+  await page.getByLabel("房间名称").fill(name);
+  await page.getByLabel("房间内昵称").fill("Alice");
+  await page.getByRole("dialog").getByRole("button", { name: "创建房间", exact: true }).click();
+  await expect(page.getByText("信令已连接")).toBeVisible();
+  return page.url();
+}
+
+async function joinInBrowser(browser: Browser, link: string, name: string) {
+  const page = await openClient(browser, link);
+  await page.getByLabel("房间内昵称").fill(name);
+  await page.getByRole("dialog").getByRole("button", { name: "加入房间", exact: true }).click();
+  await expect(page.getByText("信令已连接")).toBeVisible();
+  return page;
+}
+
+test("lobby navigation preserves the live room, consumes updates and releases the composer", async ({ page: alice, browser, request }) => {
+  const requests: string[] = [];
+  alice.on("request", request => { if (request.method() === "POST") requests.push(new URL(request.url()).pathname); });
+  await alice.addInitScript(() => {
+    const counts = { peers: 0, microphones: 0, sockets: 0, weak: false };
+    Object.assign(window, { meshTest: counts });
+    window.RTCPeerConnection = class extends RTCPeerConnection {
+      constructor(config?: RTCConfiguration) { super(config); counts.peers++; }
+      async getStats(selector?: MediaStreamTrack | null) {
+        const result = await super.getStats(selector);
+        if (!counts.weak) return result;
+        const rows = new Map();
+        result.forEach(stat => rows.set(stat.id, stat.type === "candidate-pair" ? { ...stat, currentRoundTripTime: .42 } : stat));
+        return rows as unknown as RTCStatsReport;
+      }
+    };
+    window.WebSocket = class extends WebSocket {
+      constructor(url: URL | string, protocols?: string | string[]) {
+        super(url, protocols);
+        if (new URL(url, location.href).pathname.startsWith("/ws/rooms/")) counts.sockets++;
+      }
+    };
+    const capture = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = constraints => { counts.microphones++; return capture(constraints); };
+  });
+  const link = await createInBrowser(alice, "保留连接测试");
+  const bob = await joinInBrowser(browser, link, "Bob");
+  const carol = await joinInBrowser(browser, link, "Carol");
+  try {
+    await expect(alice.getByText("已连接 2 人")).toBeVisible();
+    await expect(bob.getByText("已连接 2 人")).toBeVisible();
+    await expect(carol.getByText("已连接 2 人")).toBeVisible();
+    await send(bob, "切页前的消息");
+    await expect(alice.getByRole("log")).toContainText("切页前的消息");
+    const counts = () => alice.evaluate(() => (window as unknown as { meshTest: { peers: number; microphones: number; sockets: number; weak: boolean } }).meshTest);
+    await expect.poll(async () => (await counts()).microphones).toBe(1);
+    const baseline = await counts();
+    expect(baseline).toMatchObject({ peers: 2, sockets: 1, microphones: 1 });
+    const composer = (page: Page) => page.getByRole("textbox", { name: "聊天消息" });
+    await Promise.all([composer(alice).fill("Alice draft"), composer(carol).fill("Carol draft")]);
+    await expect(bob.getByText("Alice、Carol 正在输入…")).toBeVisible();
+
+    await alice.getByRole("button", { name: "语音大厅", exact: true }).click();
+    const entry = alice.getByRole("region", { name: "当前房间" });
+    await expect(alice.getByRole("heading", { name: "语音大厅." })).toBeVisible();
+    await expect(entry).toContainText("保留连接测试");
+    await expect(entry).toContainText("3 人在线");
+    await expect(entry).toContainText("信令已连接");
+    await expect(bob.getByText(/Alice.*正在输入/)).toHaveCount(0);
+    await composer(carol).fill("");
+
+    const other = await create(request);
+    await alice.getByLabel("邀请链接或房间 ID").fill(other.room.id);
+    await alice.getByRole("button", { name: "加入房间", exact: true }).click();
+    await expect(alice.getByRole("alert")).toContainText("请先离开当前房间");
+    await send(bob, "大厅收到的消息");
+    const notice = alice.getByRole("complementary", { name: "消息通知" });
+    await expect(notice.getByRole("button", { name: /保留连接测试.*Bob.*大厅收到的消息/ })).toBeVisible();
+    await notice.getByRole("button", { name: /大厅收到的消息/ }).click();
+    await expect(alice.getByRole("log")).toContainText("切页前的消息");
+    await expect(alice.getByRole("log")).toContainText("大厅收到的消息");
+    await expect(alice.getByRole("button", { name: "成员详情 Carol" })).toBeVisible();
+
+    await alice.goBack();
+    await expect(entry).toBeVisible();
+    await alice.goForward();
+    await expect(alice.getByRole("heading", { name: "保留连接测试" })).toBeVisible();
+    await alice.getByRole("button", { name: "语音大厅", exact: true }).click();
+    await entry.getByRole("button", { name: "返回当前房间" }).click();
+    await expect(alice).toHaveURL(link);
+    expect(await counts()).toEqual(baseline);
+    expect(requests.filter(path => path.endsWith("/leave") || path.endsWith("/join") || path.endsWith("/reconnect"))).toEqual([]);
+
+    await alice.evaluate(() => { (window as unknown as { meshTest: { weak: boolean } }).meshTest.weak = true; });
+    const bobCard = alice.getByRole("button", { name: "成员详情 Bob" });
+    await expect(bobCard).toHaveAccessibleDescription("连接较弱", { timeout: 8000 });
+    await expect(carol.getByRole("button", { name: "成员详情 Bob" })).not.toContainText("连接较弱");
+    await alice.getByRole("button", { name: "离开房间" }).click();
+    await expect(alice.getByRole("heading", { name: "语音大厅." })).toBeVisible();
+    await expect(entry).toHaveCount(0);
+    await expect.poll(() => requests.filter(path => path.endsWith("/leave")).length).toBe(1);
+    await expect(bob.getByRole("button", { name: "成员详情 Alice" })).toHaveCount(0);
+  } finally {
+    await Promise.all([bob.context().close(), carol.context().close()]);
+  }
+});
+
+test("notification preferences use explicit permission and route system clicks to the live room", async ({ page: alice, browser }) => {
+  await alice.addInitScript(() => {
+    const state = { permission: "default", requests: 0, hidden: false, deliveries: [] as { title: string; options: NotificationOptions }[],
+      activate: () => {}, focus: 0, closes: 0 };
+    Object.assign(window, { notificationTest: state });
+    Object.defineProperty(document, "hidden", { get: () => state.hidden });
+    window.focus = () => { state.focus++; };
+    Object.defineProperty(window, "Notification", { configurable: true, value: class {
+      static get permission() { return state.permission; }
+      static async requestPermission() { state.requests++; state.permission = "granted"; return state.permission; }
+      onclick?: () => void;
+      constructor(title: string, options: NotificationOptions) {
+        state.deliveries.push({ title, options });
+        state.activate = () => this.onclick?.();
+      }
+      close() { state.closes++; }
+    } });
+  });
+  const state = () => alice.evaluate(() => {
+    const record = (window as unknown as { notificationTest: { activate: () => void; requests: number; hidden: boolean; deliveries: unknown[]; focus: number; closes: number } }).notificationTest;
+    return { requests: record.requests, deliveries: record.deliveries, focus: record.focus, closes: record.closes };
+  });
+  const link = await createInBrowser(alice, "通知测试");
+  const bob = await joinInBrowser(browser, link, "Bob");
+  try {
+    await expect(alice.getByText("已连接 1 人")).toBeVisible();
+    await alice.getByRole("button", { name: "偏好设置", exact: true }).click();
+    await alice.getByRole("button", { name: "通知", exact: true }).click();
+    await expect(alice.getByText("尚未授权系统通知。")).toBeVisible();
+    expect((await state()).requests).toBe(0);
+    await alice.getByRole("button", { name: "启用系统通知" }).click();
+    await expect(alice.getByText("已允许系统通知。")).toBeVisible();
+    await alice.getByRole("switch", { name: "页面内通知" }).uncheck();
+    await alice.getByRole("switch", { name: "消息声音" }).uncheck();
+    await alice.getByRole("button", { name: "保存设置" }).click();
+    await expect(alice.getByRole("dialog")).toHaveCount(0);
+    const toasts = alice.getByRole("complementary", { name: "消息通知" });
+    await send(bob, "房间前台消息");
+    await expect(alice.getByRole("log")).toContainText("房间前台消息");
+    expect((await state()).deliveries).toHaveLength(0);
+    await alice.getByRole("button", { name: "语音大厅", exact: true }).click();
+    await send(bob, "页面内通知已关闭");
+    await expect(bob.getByText("已送达 1 人")).toHaveCount(2);
+    await expect(toasts.getByRole("button")).toHaveCount(0);
+    await alice.evaluate(() => { (window as unknown as { notificationTest: { hidden: boolean } }).notificationTest.hidden = true; });
+    await send(bob, "系统通知预览");
+    await expect.poll(async () => (await state()).deliveries).toEqual([
+      { title: "通知测试", options: expect.objectContaining({ silent: true, body: "Bob · 系统通知预览" }) },
+    ]);
+    await expect(toasts.getByRole("button")).toHaveCount(0);
+    await alice.evaluate(() => {
+      const state = (window as unknown as { notificationTest: { hidden: boolean; activate(): void } }).notificationTest;
+      state.hidden = false;
+      state.activate();
+    });
+    await expect(alice).toHaveURL(link);
+    await expect(alice.getByRole("log")).toContainText("系统通知预览");
+    expect(await state()).toMatchObject({ focus: 1, closes: 1, requests: 1 });
+  } finally { await bob.context().close(); }
+});
+
 const bearer = (memberToken: string) => ({ Authorization: "Bearer " + memberToken });
 
 function socketFor(baseURL: string | undefined, id: string, ticket: string) {

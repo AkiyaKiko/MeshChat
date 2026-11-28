@@ -1,9 +1,10 @@
 import { useI18n } from "../i18n";
 import { useEffect, useRef, useState } from "react";
-import { AudioLines, Mic, Network, ShieldCheck } from "lucide-react";
+import { AudioLines, Bell, Mic, Network, ShieldCheck } from "lucide-react";
 import type { MeshChat } from "../state/useMeshChat";
 import type { MeshSettings } from "../rtc/types";
 import { customTurnServer } from "../rtc/turn";
+import { desktopPermission, requestDesktopPermission } from "../state/notifications";
 import type { SettingsTab } from "./Lobby";
 import { policyName } from "./connectionLabels";
 import { Button } from "./ui/Button";
@@ -15,6 +16,55 @@ function Toggle({ label, checked, change }: { label: string; checked: boolean; c
 function Volume({ label, value, change }: { label: string; value: number; change(v: number): void }) {
   return <label className="range-row"><span>{label}<small>{Math.round(value * 100)}%</small></span>
     <input type="range" min="0" max="100" value={Math.round(value * 100)} onChange={e => change(Number(e.target.value) / 100)} /></label>;
+}
+
+const permissionLabel = {
+  default: "尚未授权系统通知。", granted: "已允许系统通知。",
+  denied: "系统通知权限已被拒绝。可在浏览器的站点设置中修改。",
+  unsupported: "此浏览器不支持系统通知。",
+} as const;
+
+function NotificationSettings({ settings, onEdit }: { settings: MeshSettings; onEdit: <K extends keyof MeshSettings>(key: K, value: MeshSettings[K]) => void }) {
+  const { t } = useI18n();
+  const [permission, setPermission] = useState(desktopPermission);
+  const [requesting, setRequesting] = useState(false);
+  useEffect(() => {
+    const update = () => setPermission(desktopPermission());
+    let status: PermissionStatus | undefined;
+    let listening = true;
+    void navigator.permissions?.query({ name: "notifications" }).then(result => {
+      if (!listening) return;
+      status = result;
+      status.addEventListener("change", update);
+      update();
+    }).catch(() => {});
+    window.addEventListener("focus", update);
+    return () => {
+      listening = false;
+      status?.removeEventListener("change", update);
+      window.removeEventListener("focus", update);
+    };
+  }, []);
+  return <>
+    <div className="toggle-group">{([
+      ["messageSoundEnabled", "消息声音"],
+      ["inAppNotificationsEnabled", "页面内通知"],
+      ["desktopNotificationsEnabled", "系统通知"],
+      ["silentDesktopNotifications", "静默系统通知"],
+    ] as const).map(([key, label]) => <Toggle key={key} label={t(label)} checked={settings[key]} change={value => onEdit(key, value)} />)}</div>
+    <div className="notification-permission">
+      <div><p className="form-note" role="status">{t(permissionLabel[permission])}</p>
+        <p className="form-note">{t("系统通知仅在 MeshChat 页面打开时可用。")}</p></div>
+      <Button type="button" variant="secondary" size="small" disabled={requesting || permission !== "default"} onClick={async () => {
+        setRequesting(true);
+        try {
+          const next = await requestDesktopPermission();
+          setPermission(next);
+          if (next === "granted") onEdit("desktopNotificationsEnabled", true);
+        } finally { setRequesting(false); }
+      }}>{t("启用系统通知")}</Button>
+    </div>
+  </>;
 }
 
 function InputTest({ app, options, onDevices }: { app: MeshChat; options: MeshSettings; onDevices(): void }) {
@@ -90,7 +140,7 @@ export function Settings({ app, initialTab, onDone }: { app: MeshChat; initialTa
   const canSelectOutput = typeof HTMLMediaElement !== "undefined" && ("setSinkId" in HTMLMediaElement.prototype || (typeof AudioContext !== "undefined" && "setSinkId" in AudioContext.prototype));
   const deviceOptions = (kind: MediaDeviceKind) => devices.filter(d => d.kind === kind && d.deviceId && d.deviceId !== "default").map((d, i) => <option value={d.deviceId} key={d.deviceId}>{d.label || t("设备 {count}", { count: i + 1 })}</option>);
   return <>
-    <div className="settings-tabs">{([["audio",t("音频"),AudioLines],["network",t("网络"),Network],["privacy",t("隐私"),ShieldCheck]] as const).map(([id,label,Icon]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => { setTab(id); setFeedback(""); }}><Icon size={16} />{label}</button>)}</div>
+    <div className="settings-tabs">{([["audio",t("音频"),AudioLines],["network",t("网络"),Network],["notifications",t("通知"),Bell],["privacy",t("隐私"),ShieldCheck]] as const).map(([id,label,Icon]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => { setTab(id); setFeedback(""); }}><Icon size={16} />{label}</button>)}</div>
     <form className="form-stack" onSubmit={async e => { e.preventDefault(); if (!validateTurn()) { setTab("network"); return; } setWorking(true); try { await app.updateSettings(draft); onDone(); } catch { setFeedback("设置未能全部应用，请检查所选设备或 TURN 配置。"); } finally { if (mounted.current) setWorking(false); } }}>
       {tab === "audio" && <>
         <div className="field-pair"><label>{t("麦克风")}<select value={draft.inputDevice} onChange={e => edit("inputDevice", e.target.value)}><option value="">{t("系统默认")}</option>{deviceOptions("audioinput")}</select></label>
@@ -116,6 +166,7 @@ export function Settings({ app, initialTab, onDone }: { app: MeshChat; initialTa
           catch (cause) { setFeedback(cause instanceof Error ? cause.message : "TURN 服务测试失败。"); } finally { setWorking(false); }
         }}>{t("应用并测试 TURN")}</Button> : <p className="form-note">{t("加入房间后可测试 TURN 服务，并查看每位成员的 IPv4、IPv6 或中继连接状态。")}</p>}
       </>}
+      {tab === "notifications" && <NotificationSettings settings={draft} onEdit={edit} />}
       {tab === "privacy" && <><Toggle label={t("向新成员共享最近聊天记录")} checked={draft.shareHistory} change={v => edit("shareHistory",v)} /><p className="form-note">{t("新成员会向在线成员请求最近 100 条消息。消息只保存在当前页面内存中，离开后清除。")}</p></>}
       {feedback && <p className="inline-feedback" role="status">{message(feedback)}</p>}
       <div className="form-actions"><Button variant="secondary" type="button" onClick={onDone}>{t("关闭设置")}</Button><Button disabled={working}>{t("保存设置")}</Button></div>

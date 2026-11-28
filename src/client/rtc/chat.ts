@@ -4,6 +4,9 @@ const encoder = new TextEncoder();
 const MAX_FRAME = 16 * 1024;
 const HISTORY_LIMIT = 100;
 const HISTORY_BYTES = 256 * 1024;
+const TYPING_IDLE_MS = 1800;
+const TYPING_REFRESH_MS = 1200;
+const TYPING_EXPIRY_MS = 3000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const wireSize = (value: string) => encoder.encode(value).byteLength;
 type WireMessage = Omit<ChatMessage, 'receivedBy'>;
@@ -29,14 +32,19 @@ interface ChatPeer {
 
 export class RoomChat {
   private messages = new Map<string, ChatMessage>();
+  private seenIds = new Set<string>();
   private peers = new Map<string, ChatPeer>();
+  private typingPeers = new Map<string, number>();
+  private typingTimer?: number;
+  private lastTypingSent?: number;
   private cached: ChatMessage[] = [];
   shareHistory = true;
 
   constructor(private roomId: string, private selfId: string, private changed: () => void,
-    private report: (message: string) => void) {}
+    private report: (message: string) => void, private incoming?: (message: ChatMessage) => void) {}
 
   get list() { return this.cached; }
+  get typingUsers() { return [...this.typingPeers.keys()]; }
   get syncing() { return [...this.peers.values()].some(p => p.history !== undefined); }
   ready(id: string) { return this.peers.get(id)?.channel.readyState === 'open'; }
 
@@ -48,16 +56,57 @@ export class RoomChat {
     this.changed();
   }
   private add(m: WireMessage) {
-    if (!this.messages.has(m.id)) this.messages.set(m.id, { ...m, receivedBy: [] });
+    if (this.seenIds.has(m.id)) return;
+    this.seenIds.add(m.id);
+    const message: ChatMessage = { ...m, receivedBy: [] };
+    this.messages.set(m.id, message);
+    return message;
   }
   send(content: string, username: string) {
     content = content.trim();
     if (!content || content.length > 2000) throw new Error('消息长度应为 1 至 2000 个字符。');
+    this.setTyping(false);
     const message: WireMessage = { id: crypto.randomUUID(), roomId: this.roomId, senderId: this.selfId,
       username, content, createdAt: Date.now(), type: 'text' };
     this.add(message);
     for (const peer of this.peers.values()) this.enqueue(peer, { type: 'chat.message', message });
     this.update();
+  }
+  setTyping(active: boolean) {
+    window.clearTimeout(this.typingTimer);
+    if (!active) {
+      if (this.lastTypingSent === undefined) return;
+      this.lastTypingSent = undefined;
+    } else {
+      this.typingTimer = window.setTimeout(() => this.setTyping(false), TYPING_IDLE_MS);
+      const now = Date.now();
+      if (this.lastTypingSent !== undefined && now - this.lastTypingSent < TYPING_REFRESH_MS) return;
+      this.lastTypingSent = now;
+    }
+    for (const peer of this.peers.values()) this.sendTyping(peer, active);
+  }
+
+  private sendTyping({ channel }: ChatPeer, isTyping: boolean) {
+    if (channel.readyState !== 'open' || channel.bufferedAmount >= 48 * 1024) return;
+    // Drop transient updates on congested channels. Receivers expire them automatically.
+    try { channel.send(JSON.stringify({ type: 'chat.typing', roomId: this.roomId, isTyping })); }
+    catch { /* The channel may have just closed. */ }
+  }
+
+  clearTyping(id: string) {
+    const timer = this.typingPeers.get(id);
+    if (timer === undefined) return;
+    window.clearTimeout(timer);
+    this.typingPeers.delete(id);
+    this.changed();
+  }
+
+  private receiveTyping(id: string, isTyping: boolean) {
+    if (!isTyping) { this.clearTyping(id); return; }
+    const timer = this.typingPeers.get(id);
+    window.clearTimeout(timer);
+    this.typingPeers.set(id, window.setTimeout(() => this.clearTyping(id), TYPING_EXPIRY_MS));
+    if (timer === undefined) this.changed();
   }
   private enqueue(peer: ChatPeer, body: object) {
     if (peer.channel.readyState !== 'open') return;
@@ -113,11 +162,17 @@ export class RoomChat {
       case 'chat.message': {
         const m = parseMessage(frame.message, this.roomId);
         if (!m || m.senderId !== id) return;
-        this.add(m);
+        const added = this.add(m);
         this.enqueue(peer, { type: 'chat.ack', messageId: m.id });
-        this.update();
+        if (added) {
+          this.update();
+          if (id !== this.selfId) this.incoming?.(added);
+        }
         break;
       }
+      case 'chat.typing':
+        if (typeof frame.isTyping === 'boolean') this.receiveTyping(id, frame.isTyping);
+        break;
       case 'chat.ack': {
         const m = this.messages.get(frame.messageId);
         if (!m || m.senderId !== this.selfId || m.receivedBy.includes(id)) return;
@@ -158,6 +213,7 @@ export class RoomChat {
     const opened = () => {
       peer.history = { messages: [], bytes: 0, timer: window.setTimeout(() => this.finish(peer), 8000) };
       this.enqueue(peer, { type: 'chat.history.request', requesterId: this.selfId, limit: HISTORY_LIMIT });
+      if (this.lastTypingSent !== undefined) this.sendTyping(peer, true);
       this.changed();
     };
     channel.onopen = opened;
@@ -167,14 +223,17 @@ export class RoomChat {
     const peer = this.peers.get(id);
     if (!peer) return;
     this.peers.delete(id);
+    this.clearTyping(id);
     this.finish(peer);
     peer.channel.onopen = peer.channel.onmessage = peer.channel.onclose = peer.channel.onbufferedamountlow = null;
     peer.channel.close();
     this.changed();
   }
   close() {
+    this.setTyping(false);
     for (const id of this.peers.keys()) this.remove(id);
     this.messages.clear();
+    this.seenIds.clear();
     this.cached = [];
   }
 }

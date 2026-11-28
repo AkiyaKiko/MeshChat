@@ -6,7 +6,7 @@ import { MeshArt } from "./MeshArt";
 import type { MeshSettings } from "../rtc/types";
 import { policyName } from "./connectionLabels";
 
-export type SettingsTab = "audio" | "network" | "privacy";
+export type SettingsTab = "audio" | "network" | "notifications" | "privacy";
 export type Recent = { id: string; name: string; date: number };
 
 type Props = {

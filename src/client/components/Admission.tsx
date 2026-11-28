@@ -4,7 +4,7 @@ import { Dice5, KeyRound, UsersRound } from "lucide-react";
 import { randomUsername, type MeshChat, type RoomInfo } from "../state/useMeshChat";
 import { Button } from "./ui/Button";
 
-export function Admission({ app, roomId, onDone }: { app: MeshChat; roomId?: string; onDone(): void }) {
+export function Admission({ app, roomId, onDone }: { app: MeshChat; roomId?: string; onDone(roomId: string): void }) {
   const { t, language } = useI18n();
   const [name, setName] = useState("");
   const [username, setUsername] = useState(() => randomUsername(language));
@@ -24,9 +24,10 @@ export function Admission({ app, roomId, onDone }: { app: MeshChat; roomId?: str
   return <form className="form-stack" onSubmit={async e => {
     e.preventDefault();
     try {
-      if (roomId) await app.joinRoom({ roomId, username: username.trim(), password });
-      else await app.createRoom({ name: name.trim(), username: username.trim(), maxMembers, password });
-      onDone();
+      const joined = roomId
+        ? await app.joinRoom({ roomId, username: username.trim(), password })
+        : await app.createRoom({ name: name.trim(), username: username.trim(), maxMembers, password });
+      onDone(joined);
     } catch { /* API errors are shown by the surrounding dialog. */ }
   }}>
     {info ? <div className="join-summary"><strong>{info.name}</strong><span><UsersRound size={15} />{info.memberCount} / {info.maxMembers}{info.hasPassword && <KeyRound size={15} />}</span></div> :

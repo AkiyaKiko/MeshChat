@@ -1,7 +1,34 @@
 import type { MeshSettings, PeerStats } from './types';
 
-type Counters = { time: number; bytes: number; received: number; lost: number };
+type Counters = { time: number; bytes?: number; received?: { id: string; packets: number; lost: number } };
 export type PreviousSample = { counters?: Counters };
+export const weakThresholds = { rttMs: 350, lossPercent: 5, jitterMs: 40 };
+export type QualityHistory = { quality: PeerStats['quality']; weak: number; normal: number };
+
+export function assessQuality(history: QualityHistory, stats: PeerStats): PeerStats['quality'] {
+  if (!isConnected(stats)) {
+    history.weak = history.normal = 0;
+    history.quality = 'unknown';
+    return history.quality;
+  }
+  const available = (Object.keys(weakThresholds) as (keyof typeof weakThresholds)[])
+    .flatMap(key => { const value = stats[key]; return value !== undefined && Number.isFinite(value) ? [value >= weakThresholds[key]] : []; });
+  if (available.includes(true)) {
+    history.normal = 0;
+    if (++history.weak >= 2) history.quality = 'weak';
+  } else if (available.length) {
+    history.weak = 0;
+    if (++history.normal >= 3) history.quality = 'good';
+  } else {
+    // Missing samples break a streak without discarding the last usable result.
+    history.weak = history.normal = 0;
+  }
+  return history.quality;
+}
+
+export function isConnected({ connectionState, iceState }: Pick<PeerStats, 'connectionState' | 'iceState'>) {
+  return connectionState === 'connected' && (iceState === 'connected' || iceState === 'completed');
+}
 
 interface Stat {
   id: string; type: string; timestamp: number; selectedCandidatePairId?: string;
@@ -19,7 +46,7 @@ function family(address?: string) {
 }
 export function initialStats(pc: RTCPeerConnection): PeerStats {
   return { iceState: pc.iceConnectionState, connectionState: pc.connectionState, route: 'Connecting',
-    speaking: false, chatReady: false };
+    quality: 'unknown', speaking: false, chatReady: false };
 }
 export function connectionRoute(pc: RTCPeerConnection, selected?: PeerStats['route']): PeerStats['route'] {
   if (pc.iceConnectionState === 'failed' || pc.connectionState === 'failed') return 'Failed';
@@ -46,7 +73,6 @@ export async function sampleStats(pc: RTCPeerConnection, previous: PreviousSampl
     .map(s => s.address ?? s.ip).filter(address => family(address)));
   const sending = audio.find(s => s.type === 'outbound-rtp');
   const receiving = audio.find(s => s.type === 'inbound-rtp');
-  const feedback = audio.find(s => s.type === 'remote-inbound-rtp');
   const stats: PeerStats = {
     ...initialStats(pc), route: connectionRoute(pc, route),
     localType: local?.candidateType, remoteType: remote?.candidateType, protocol: local?.protocol ?? remote?.protocol,
@@ -59,17 +85,22 @@ export async function sampleStats(pc: RTCPeerConnection, previous: PreviousSampl
   };
   const time = sending?.timestamp ?? receiving?.timestamp;
   if (time !== undefined) {
-    const sample = { time, bytes: sending?.bytesSent ?? 0, received: receiving?.packetsReceived ?? 0,
-      lost: Math.max(0, receiving?.packetsLost ?? feedback?.packetsLost ?? 0) };
+    const received = receiving?.packetsReceived !== undefined && receiving.packetsLost !== undefined
+      ? { id: receiving.id, packets: receiving.packetsReceived, lost: receiving.packetsLost } : undefined;
+    const sample = { time, bytes: sending?.bytesSent, received };
     const last = previous.counters;
     if (last && time > last.time) {
-      if (sending && sample.bytes >= last.bytes) stats.bitrateKbps = Math.round((sample.bytes - last.bytes) * 8 / (time - last.time));
-      const losses = Math.max(0, sample.lost - last.lost);
-      const total = Math.max(0, sample.received - last.received) + losses;
-      if (total) stats.lossPercent = Math.round(losses * 1000 / total) / 10;
+      if (sample.bytes !== undefined && last.bytes !== undefined && sample.bytes >= last.bytes) {
+        stats.bitrateKbps = Math.round((sample.bytes - last.bytes) * 8 / (time - last.time));
+      }
+      if (received && last.received?.id === received.id && received.packets >= last.received.packets) {
+        const losses = Math.max(0, received.lost - last.received.lost);
+        const total = received.packets - last.received.packets + losses;
+        if (total) stats.lossPercent = Math.round(losses * 1000 / total) / 10;
+      }
     }
     previous.counters = sample;
-  }
+  } else delete previous.counters;
   return stats;
 }
 

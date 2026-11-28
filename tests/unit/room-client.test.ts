@@ -10,6 +10,7 @@ vi.mock('../../src/client/rtc', () => ({
     setPeers() {}
     setUsername() {}
     playMembershipSound() {}
+    setTyping() {}
     startMicrophone() { return Promise.resolve() }
     close() {}
   },
@@ -145,9 +146,47 @@ describe('room client', () => {
     expect(sessionStorage.getItem('meshchat.member.room123')).toBeNull()
   })
 
+  it('keeps the same connection during history navigation and only leaves on request', async () => {
+    await enter()
+    const mesh = client.store.getState().mesh!
+    const socket = FakeSocket.latest
+    const close = vi.spyOn(mesh, 'close')
+    for (const path of ['/room/room123', '/', '/room/other-room', '/room/room123']) {
+      location.pathname = path
+      window.dispatchEvent(new Event('popstate'))
+      expect(client.store.getState().mesh).toBe(mesh)
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(socket.close).not.toHaveBeenCalled()
+    expect(sessionStorage.getItem('meshchat.member.room123')).toContain(memberToken)
+    await expect(client.joinRoom({ roomId: 'other-room', username: 'Guest' })).rejects.toThrow('请先离开当前房间。')
+    fetchMock.mockResolvedValueOnce(Response.json({ ok: true }))
+    await client.leaveRoom()
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/api/rooms/room123/leave')
+    expect(close).toHaveBeenCalledOnce()
+    expect(sessionStorage.getItem('meshchat.activeRoom')).toBeNull()
+  })
+
+  it('restores the active membership from the lobby after bfcache', async () => {
+    await enter()
+    const socket = FakeSocket.latest
+    window.dispatchEvent(new Event('pagehide'))
+    expect(socket.close).toHaveBeenCalledOnce()
+    expect(client.store.getState().departedRoomId).toBeNull()
+    expect(location.pathname).toBe('/')
+    fetchMock.mockResolvedValueOnce(Response.json(reconnect('restored')))
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(FakeSocket.latest.protocols).toEqual(['meshchat', 'restored'])
+    expect(location.pathname).toBe('/')
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/api/rooms/room123/reconnect')
+  })
+
   it('persists preferences while keeping relay credentials in memory', () => {
-    saveSettings({ ...defaultSettings, membershipSounds: false, relayPolicy: 'direct', turnUrl: 'turn:host.test', turnUsername: 'user', turnPassword: 'secret' })
-    expect(readSettings()).toMatchObject({ membershipSounds: false, relayPolicy: 'direct', turnPassword: '', turnUsername: '', turnUrl: '' })
+    localStorage.setItem('meshchat.settings.v1', JSON.stringify({ inputVolume: 0.4, membershipSounds: false }))
+    expect(readSettings()).toMatchObject({ inputVolume: 0.4, membershipSounds: false, messageSoundEnabled: true, inAppNotificationsEnabled: true, desktopNotificationsEnabled: false, silentDesktopNotifications: true })
+    saveSettings({ ...defaultSettings, membershipSounds: false, relayPolicy: 'direct', turnUrl: 'turn:host.test', turnUsername: 'user', turnPassword: 'secret', messageSoundEnabled: false, inAppNotificationsEnabled: false, desktopNotificationsEnabled: true, silentDesktopNotifications: false })
+    expect(readSettings()).toMatchObject({ membershipSounds: false, relayPolicy: 'direct', turnPassword: '', turnUsername: '', turnUrl: '', messageSoundEnabled: false, inAppNotificationsEnabled: false, desktopNotificationsEnabled: true, silentDesktopNotifications: false })
   })
 
   it('accepts same-site invitations and rejects unrelated origins', () => {
