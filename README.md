@@ -1,43 +1,32 @@
 # MeshChat
 
-MeshChat 是运行在 Cloudflare Workers 上的临时多人语音和文字聊天室。一个房间最多容纳 20 人，成员通过邀请链接加入，可设置房间密码。Hono Worker 处理会话和 API，SQLite Durable Objects 管理成员、房主权限和 WebSocket 信令。语音、文字和历史记录通过 WebRTC 在成员之间传输。 [技术设计书](docs/technical-design.md)
+MeshChat 是部署在 Cloudflare Workers 上的匿名临时语音和文字聊天室。打开大厅即可创建房间，或凭邀请链接和可选密码加入。每间房最多容纳 20 人，无须注册、登录或创建永久账户。
+
+浏览器优先使用 WebRTC P2P Mesh。Worker 负责房间、成员权限和 WebSocket 信令，语音、文字和近期消息同步都在浏览器之间传输。详见 [技术设计](docs/technical-design.md)。
 
 ## 本地运行
 
-使用 Node.js 24 或更新版本及 pnpm。在项目根目录运行：
+使用 Node.js 24 或更新版本和 pnpm，在项目根目录运行：
 
 ```sh
 pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-打开 [本地语音大厅](http://localhost:5173)，创建房间后可用另一个浏览器配置文件或无痕窗口加入。开发服务器会自动提供临时会话签名密钥。5173 已被占用时，启动会直接报错，方便定位端口冲突。
+打开 [本地语音大厅](http://localhost:5173)，也可以用另一个浏览器窗口加入测试。开发服务固定使用 5173，端口被占用时启动会报错。无需配置任何密钥。
 
-## 项目目录
+## 房间和连接
 
-| 路径 | 用途 |
-| --- | --- |
-| `src/client/` | React 界面、主题和应用入口 |
-| `src/client/state/` | 临时会话、房间 API、信令和浏览器偏好 |
-| `src/client/rtc/` | WebRTC 语音、文字和连接诊断 |
-| `src/client/i18n/` | 语言切换和翻译 |
-| `src/worker/` | Hono API、签名会话和 Durable Objects |
-| `tests/` | 单元测试和浏览器端到端测试 |
-| `docs/` | 技术设计文档 |
-
-## 连接与数据
-
-- 顶部可切换简体中文、English 和日本語。首次打开使用浏览器优先的受支持语言，之后会记住手动选择。
-- 生产环境通过 Cloudflare STUN 尝试 IPv4 或 IPv6 直连。默认在每对成员直连失败后询问是否允许 TURN，也可选择只直连或自动授权。本地开发默认直连，可在需要时配置自定义 TURN。打开成员详情可查看所选路径、往返延迟、丢包率、抖动和音频码率。
-- 默认开启浏览器的回声消除、降噪和自动增益。偏好设置里可选择设备、音量、按住说话与 Opus 码率。设备切换及音频处理取决于浏览器能力。
-- 自己进房、主动离开，或房间内其他成员加入和离开时，会听到不同的提示音。在“偏好设置 → 音频”可关闭成员进出提示音。提示音使用当前输出设备，并遵循输出音量和听筒开关。
-- 临时身份有效期为 8 小时。房主离开后，房主权限交给最早加入且仍在线的成员。末位成员离开后，房间保留 45 秒供重连，随后由 Durable Object Alarm 清理。聊天在浏览器内存保存，新成员可向在线成员同步最近 100 条。退出房间会清理本页聊天。
-- WebRTC 使用 DTLS-SRTP 保护语音，DataChannel 使用 DTLS 保护聊天，TURN 转发这些加密数据。生产信令使用 WSS，本地开发信令使用 WS。
-- 房间元数据和密码验证值使用 SQLite Durable Object 临时存储，房间结束时从活跃存储删除。Cloudflare 的 SQLite Durable Object 提供过去 30 天的时间点恢复功能。 [SQLite 存储文档](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/)
+- 创建或加入房间时，服务端自动分配临时成员 ID 和独立的访问凭证。凭证最长有效 8 小时，仅存于浏览器的 `sessionStorage`。房间保存凭证的 SHA-256 摘要。断线或刷新后，有效成员可在 45 秒宽限期内恢复。
+- 房间密码用于控制新成员加入，通过 PBKDF2 和随机盐存储验证值。房主可修改密码、暂停新成员加入、移出成员或关闭房间。房主离开后，权限转给最早加入且仍在线的成员。最后一人断开后，房间保留 45 秒供重连。
+- 生产环境通过 Cloudflare STUN 尝试 IPv4 或 IPv6 直连。“偏好设置 → 网络”支持填写一个或多个自定义 `turn:` 或 `turns:` 地址，用逗号或空格分隔。填写用户名和密码后，可在房间内测试是否获得中继候选。未配置 TURN 时走直连。TURN 配置保留在当前页面内存里。
+- 语音使用浏览器原生 DTLS-SRTP，文字使用 DataChannel DTLS。生产 HTTP 和信令 WebSocket 通过 HTTPS / WSS 传输。第一版信任信令服务对 SDP 指纹的转发。
+- 新成员可向在线成员同步最近 100 条消息。文字记录只存在于页面内存。语言、主题、音频偏好和最多 5 条最近访问记录保存在浏览器。服务端通过 SQLite Durable Object 保存有期限的房间数据。
 
 ## 检查
 
 ```sh
+pnpm cf-typegen
 pnpm lint
 pnpm test
 pnpm check
@@ -45,40 +34,30 @@ pnpm exec playwright install chromium
 pnpm test:e2e
 ```
 
-Playwright 使用三个相互隔离的浏览器会话与虚拟麦克风，验证密码入房、WebRTC 音频、聊天确认、历史同步和房主权限。另有 API 用例覆盖并发入房人数限制、会话注销与空房清理。安装有 Chrome 的环境可设置 `PLAYWRIGHT_CHANNEL=chrome` 复用系统浏览器。
+`pnpm check` 运行 TypeScript、Vite 构建和 Wrangler Dry Run。Playwright 用隔离的浏览器会话和虚拟麦克风检查房间管理、重连、语音和聊天。设置 `PLAYWRIGHT_CHANNEL=chrome` 可复用已安装的 Chrome。
 
-## 通过 GitHub Actions 发布
+要在本地运行实际 TURN 中继用例，启动你自己的测试 TURN 服务，将 `PLAYWRIGHT_TURN_URL`、`PLAYWRIGHT_TURN_USERNAME` 和 `PLAYWRIGHT_TURN_PASSWORD` 传给 Playwright。CI 在 runner 上临时启动 Pion TURN 来运行该用例。
 
-分支 push 和 pull request 会执行 lint、单元测试、Wrangler 构建预检和浏览器测试。推送 `v1.1.1` 这类 `vMAJOR.MINOR.PATCH` tag 时，工作流还会检查 tag 指向的提交是否在远程 `main` 的历史中。通过检查的发版才进入 Cloudflare 部署队列。 [发布工作流](.github/workflows/ci.yml)
+## CI 和发布
 
-在 GitHub 的 Actions Secrets 或 `production` 环境中配置以下值。
+[GitHub Actions](.github/workflows/ci.yml) 在任意分支 push、PR、符合 SemVer 的版本 tag 和手动触发时执行检查。支持带或不带 `v` 的版本号、预发行后缀和构建元数据。CI 无需 Cloudflare 凭据。
 
-| Secret | 用途 |
-| --- | --- |
-| `CLOUDFLARE_API_TOKEN` | 目标账户的 Workers 部署令牌，可使用 Cloudflare 的 Edit Cloudflare Workers 模板 |
-| `CLOUDFLARE_ACCOUNT_ID` | 目标 Cloudflare 账户 ID |
-| `SESSION_SECRET` | Worker 会话签名密钥，至少 32 字节。首次发布时可由工作流上传，已经在 Cloudflare 配置时可省略 |
-| `TURN_KEY_ID`、`TURN_KEY_API_TOKEN` | 可选，启用 Cloudflare Realtime TURN 时提供。也可以直接配置在 Cloudflare Worker 上 |
-
-工作流随部署上传已在 GitHub 提供的 Worker 运行时密钥。Cloudflare 会保留已有且本次未提供的密钥。 [Cloudflare CI 认证](https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/) · [Worker 密钥配置](https://developers.cloudflare.com/workers/configuration/secrets/#upload-secrets-alongside-code)
-
-先将包含发布工作流的发版提交推送到远程 `main`，再推送 tag。
-
-```sh
-git switch main
-git push origin main
-git tag -a v1.1.1 -m "Release v1.1.1"
-git push origin v1.1.1
-```
-
-## 本地执行 Cloudflare 部署
+使用本地 Wrangler OAuth 手动部署：
 
 ```sh
 pnpm exec wrangler login
-pnpm exec wrangler secret put SESSION_SECRET
 pnpm deploy
 ```
 
-使用独立的生产签名密钥，长度至少为 32 字节。修改 Wrangler 绑定后执行 `pnpm cf-typegen` 更新类型。Durable Object 迁移已在 `wrangler.json` 配置。生产从 HTTPS 地址访问，可在 Cloudflare 自定义域名开启 Always Use HTTPS。 [Workers 部署文档](https://developers.cloudflare.com/workers/wrangler/commands/workers/#deploy)
+部署会自动应用 Wrangler 中尚未应用的迁移。已有环境保留原 `v1`，`v2` 只移除旧的会话对象类，房间对象命名空间继续使用。旧版人员需重新加入才能取得新凭证。 [Cloudflare 迁移文档](https://developers.cloudflare.com/durable-objects/reference/durable-object-class-migrations-legacy/)
 
-使用 Cloudflare Realtime TURN 时，在 Cloudflare 创建 TURN Key，并通过 `pnpm exec wrangler secret put TURN_KEY_ID` 和 `pnpm exec wrangler secret put TURN_KEY_API_TOKEN` 设置生产凭据。Worker 会为已入房成员签发短期 ICE 凭证。也可在偏好设置中填写自定义 `turn:` 或 `turns:` 地址及凭据，并在入房后测试。 [Realtime TURN 凭证文档](https://developers.cloudflare.com/realtime/turn/generate-credentials/)
+## 项目目录
+
+| 路径 | 内容 |
+| --- | --- |
+| `src/client/components/` | 大厅、房间、主题和偏好设置 |
+| `src/client/state/` | 房间 API、浏览器凭证和信令 |
+| `src/client/rtc/` | WebRTC、语音、文字和连接诊断 |
+| `src/client/i18n/` | 简体中文、English、日本語 |
+| `src/worker/` | Hono 路由和房间 Durable Object |
+| `tests/` | Vitest 单元测试和 Playwright 端到端测试 |

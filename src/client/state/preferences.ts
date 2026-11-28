@@ -1,28 +1,28 @@
 import { z } from 'zod'
 import { defaultSettings, type MeshSettings } from '../rtc/types'
-import { sessionSchema, type Session } from './protocol'
+import { membershipSchema, type Membership } from './protocol'
 
-const sessionKey = 'meshchat.session.v1'
+const membershipKey = (roomId: string) => 'meshchat.member.' + roomId
 const settingsKey = 'meshchat.settings.v1'
 
-export function readSession(): { session: Session | null; expired: boolean } {
+export function readMembership(roomId: string): Membership | null {
   try {
-    const record = sessionStorage.getItem(sessionKey)
+    const key = membershipKey(roomId)
+    const record = sessionStorage.getItem(key)
     if (record) {
-      const parsed = sessionSchema.safeParse(JSON.parse(record))
-      if (parsed.success && parsed.data.expiresAt > Date.now()) return { session: parsed.data, expired: false }
-      sessionStorage.removeItem(sessionKey)
-      return { session: null, expired: true }
+      const parsed = membershipSchema.safeParse(JSON.parse(record))
+      if (parsed.success && parsed.data.expiresAt > Date.now()) return parsed.data
+      sessionStorage.removeItem(key)
     }
   } catch { /* Storage may be disabled in private browsing. */ }
-  return { session: null, expired: false }
+  return null
 }
 
-export function saveSession(session: Session | null) {
+export function saveMembership(roomId: string, membership: Membership | null) {
   try {
-    if (session) sessionStorage.setItem(sessionKey, JSON.stringify(session))
-    else sessionStorage.removeItem(sessionKey)
-  } catch { /* The in-memory session still works. */ }
+    if (membership) sessionStorage.setItem(membershipKey(roomId), JSON.stringify(membership))
+    else sessionStorage.removeItem(membershipKey(roomId))
+  } catch { /* The in-memory credential still works. */ }
 }
 
 const persistedSettings = z.object({
@@ -32,7 +32,6 @@ const persistedSettings = z.object({
   pushToTalk: z.boolean(), membershipSounds: z.boolean(), shareHistory: z.boolean(),
   bitrate: z.enum(['adaptive', 'economy', 'standard', 'clear', 'high', 'custom']),
   customKbps: z.number().min(16).max(64), relayPolicy: z.enum(['direct', 'ask', 'auto']),
-  relayProvider: z.enum(['cloudflare', 'custom']),
 }).partial()
 
 export function readSettings(): MeshSettings {

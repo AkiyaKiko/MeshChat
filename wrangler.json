@@ -3,9 +3,6 @@
   "name": "meshchat",
   "main": "./src/worker/index.ts",
   "compatibility_date": "2025-10-08",
-  "compatibility_flags": ["nodejs_compat"],
-  "observability": { "enabled": true },
-  "upload_source_maps": true,
   "assets": {
     "directory": "./dist/client",
     "not_found_handling": "single-page-application",
@@ -13,15 +10,14 @@
   },
   "durable_objects": {
     "bindings": [
-      { "name": "ROOMS", "class_name": "RoomDurableObject" },
-      { "name": "SESSIONS", "class_name": "SessionGuard" }
+      { "name": "ROOMS", "class_name": "RoomDurableObject" }
     ]
   },
   "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["RoomDurableObject", "SessionGuard"] }
+    { "tag": "v1", "new_sqlite_classes": ["RoomDurableObject", "SessionGuard"] },
+    { "tag": "v2", "deleted_classes": ["SessionGuard"] }
   ],
   "ratelimits": [
     { "name": "ADMISSIONS", "namespace_id": "4201", "simple": { "limit": 30, "period": 60 } }
-  ],
-  "secrets": { "required": ["SESSION_SECRET"] }
+  ]
 }

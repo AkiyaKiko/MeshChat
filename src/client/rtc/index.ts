@@ -2,11 +2,12 @@ import { RoomAudio } from './audio';
 import { RoomChat } from './chat';
 import { connectionRoute, initialStats, limitBitrate, sampleStats } from './diagnostics';
 import type { PreviousSample } from './diagnostics';
+import { customTurnServer } from './turn';
 import type { MeshOptions, MeshSettings, PeerStats, Signal } from './types';
 export * from './types';
 
-const iceServers: RTCIceServer[] = import.meta.env.DEV ? [] : [{ urls: 'stun:stun.cloudflare.com:3478' }];
-const DIRECT: RTCConfiguration = { iceServers, iceTransportPolicy: 'all', bundlePolicy: 'max-bundle' };
+const stunServers: RTCIceServer[] = import.meta.env.DEV ? [] : [{ urls: 'stun:stun.cloudflare.com:3478' }];
+const DIRECT: RTCConfiguration = { iceServers: stunServers, iceTransportPolicy: 'all', bundlePolicy: 'max-bundle' };
 const isRelayCandidate = (line: string) => /\btyp relay\b/.test(line);
 interface Peer {
   id: string;
@@ -25,10 +26,8 @@ interface Peer {
   prompt: boolean;
   authorized: boolean;
   declined: boolean;
-  installing: boolean;
   lastAttempt: number;
   recovery?: number;
-  renew?: number;
 }
 
 export class MeshTransport {
@@ -42,8 +41,6 @@ export class MeshTransport {
   private levelTimer: number;
   private statsTimer: number;
   private level = 0;
-  private cloudCredentials?: { refreshAt: number; value: ReturnType<MeshOptions['getTurn']> };
-  private relayRevision = 0;
   private probes = new Set<() => void>();
 
   constructor(private options: MeshOptions) {
@@ -114,9 +111,8 @@ export class MeshTransport {
   }
   async setSettings(settings: MeshSettings) {
     const old = this.settings;
-    const relayChanged = old.relayProvider !== settings.relayProvider || old.turnUrl !== settings.turnUrl ||
+    const relayChanged = old.turnUrl !== settings.turnUrl ||
       old.turnUsername !== settings.turnUsername || old.turnPassword !== settings.turnPassword;
-    if (relayChanged) this.relayRevision++;
     this.settings = settings;
     this.chat.shareHistory = settings.shareHistory;
     for (const p of [...this.peers.values()]) {
@@ -125,7 +121,7 @@ export class MeshTransport {
       } else if (p.prompt && settings.relayPolicy === 'auto') {
         this.allowRelay(p.id);
       } else if (p.authorized && relayChanged) {
-        void this.installRelay(p);
+        this.installRelay(p);
       } else if ((relayChanged || old.relayPolicy !== settings.relayPolicy) && !p.authorized && this.broken(p)) {
         p.declined = false;
         this.considerRelay(p);
@@ -157,8 +153,7 @@ export class MeshTransport {
     const pc = new RTCPeerConnection(DIRECT);
     const p: Peer = { id, pc, polite: this.options.selfId > id, makingOffer: false, ignoreOffer: false,
       pendingCandidates: [], incoming: Promise.resolve(), stats: initialStats(pc), sample: {}, polling: false,
-      requestSent: false, requestReceived: false, prompt: false, authorized: false, declined: false,
-      installing: false, lastAttempt: 0 };
+      requestSent: false, requestReceived: false, prompt: false, authorized: false, declined: false, lastAttempt: 0 };
     this.peers.set(id, p);
     pc.onicecandidate = ({ candidate }) => {
       if (candidate && this.active(p) && (p.authorized || !isRelayCandidate(candidate.candidate))) {
@@ -264,11 +259,11 @@ export class MeshTransport {
     for (const p of this.peers.values()) if (this.broken(p)) { p.pc.restartIce(); this.schedule(p, 12000); }
   };
   private get relayAllowed() {
-    return this.settings.relayPolicy !== 'direct' && (!import.meta.env.DEV || this.settings.relayProvider === 'custom');
+    return this.settings.relayPolicy !== 'direct' && Boolean(this.settings.turnUrl.trim());
   }
   private considerRelay(p: Peer) {
     if (p.authorized) {
-      if (!p.installing && Date.now() - p.lastAttempt > 20000) void this.installRelay(p);
+      if (Date.now() - p.lastAttempt > 20000) this.installRelay(p);
       return;
     }
     if (!this.relayAllowed || p.declined) {
@@ -309,7 +304,7 @@ export class MeshTransport {
     p.prompt = false;
     if (!p.authorized) {
       p.authorized = true;
-      void this.installRelay(p);
+      this.installRelay(p);
     }
     this.publish();
   }
@@ -330,62 +325,29 @@ export class MeshTransport {
     p.requestSent = p.requestReceived = p.prompt = false;
     this.publish();
   }
-  private async servers() {
-    if (this.settings.relayProvider === 'custom') {
-      const urls = this.settings.turnUrl.trim().split(/[\s,]+/).filter(Boolean);
-      if (!urls.length || urls.some(url => !/^turns?:[^/\s]+$/i.test(url))) throw new Error('请输入有效的 turn: 或 turns: 服务器地址。');
-      return [{ urls, username: this.settings.turnUsername, credential: this.settings.turnPassword }];
-    }
-    if (!this.cloudCredentials || Date.now() >= this.cloudCredentials.refreshAt) {
-      const value = this.options.getTurn();
-      const credentials = { refreshAt: Infinity, value };
-      this.cloudCredentials = credentials;
-      value.then(({ expiresAt }) => {
-        const ttl = expiresAt - Date.now();
-        credentials.refreshAt = expiresAt - Math.min(60000, Math.max(0, ttl / 5));
-      }, () => { if (this.cloudCredentials === credentials) this.cloudCredentials = undefined; });
-    }
-    return (await this.cloudCredentials.value).iceServers;
-  }
-  private async installRelay(p: Peer) {
-    if (!p.authorized || p.installing) return;
-    const revision = this.relayRevision;
-    p.installing = true;
+  private installRelay(p: Peer) {
+    if (!this.active(p) || !p.authorized) return;
     p.lastAttempt = Date.now();
     try {
-      const servers = await this.servers();
-      if (!this.active(p) || !p.authorized || revision !== this.relayRevision) return;
-      p.pc.setConfiguration({ ...DIRECT, iceServers: [...iceServers, ...servers] });
+      const server = customTurnServer(this.settings);
+      if (!server) return;
+      p.pc.setConfiguration({ ...DIRECT, iceServers: [...stunServers, server] });
       p.pc.restartIce();
-      clearTimeout(p.renew);
-      if (this.settings.relayProvider === 'cloudflare') {
-        const refreshAt = this.cloudCredentials?.refreshAt ?? Date.now() + 60000;
-        p.renew = window.setTimeout(() => { if (this.active(p)) void this.installRelay(p); }, Math.max(1000, refreshAt - Date.now() + 100));
-      }
-    } catch (e) {
-      if (this.active(p) && revision === this.relayRevision) {
-        this.report(e);
-        if (p.authorized && this.settings.relayProvider === 'cloudflare') {
-          clearTimeout(p.renew);
-          p.renew = window.setTimeout(() => { if (this.active(p)) void this.installRelay(p); }, 30000);
-        }
-      }
-    } finally {
-      p.installing = false;
-      if (this.active(p) && p.authorized && revision !== this.relayRevision) void this.installRelay(p);
-    }
+    } catch { this.options.onError('TURN 服务测试失败。'); }
   }
   async testTurn(): Promise<boolean> {
-    const servers = await this.servers();
-    if (this.closed) return false;
-    const pc = new RTCPeerConnection({ iceServers: servers, iceTransportPolicy: 'relay' });
-    return new Promise<boolean>((resolve, reject) => {
-      const finish = (value: boolean, error?: unknown) => {
+    const server = customTurnServer(this.settings);
+    if (this.closed || !server) return false;
+    let pc: RTCPeerConnection;
+    try { pc = new RTCPeerConnection({ iceServers: [server], iceTransportPolicy: 'relay' }); }
+    catch { throw new Error('TURN 服务测试失败。'); }
+    return new Promise<boolean>(resolve => {
+      const finish = (value: boolean) => {
         clearTimeout(timer);
         this.probes.delete(cancel);
         pc.onicecandidate = null;
         pc.close();
-        if (error) reject(error); else resolve(value);
+        resolve(value);
       };
       const cancel = () => finish(false);
       const timer = window.setTimeout(cancel, 12000);
@@ -395,7 +357,7 @@ export class MeshTransport {
         else if (candidate.type === 'relay' || isRelayCandidate(candidate.candidate)) finish(true);
       };
       pc.createDataChannel('probe');
-      void pc.setLocalDescription().catch(e => finish(false, e));
+      void pc.setLocalDescription().catch(() => finish(false));
     });
   }
   private remove(id: string) {
@@ -403,7 +365,6 @@ export class MeshTransport {
     if (!p) return;
     this.peers.delete(id);
     clearTimeout(p.recovery);
-    clearTimeout(p.renew);
     p.pc.ontrack = p.pc.onicecandidate = p.pc.onnegotiationneeded = p.pc.ondatachannel = null;
     p.pc.onconnectionstatechange = p.pc.oniceconnectionstatechange = null;
     this.chat.remove(id);
@@ -420,6 +381,5 @@ export class MeshTransport {
     for (const id of this.peers.keys()) this.remove(id);
     this.chat.close();
     this.audio.close(withLeaveSound);
-    this.cloudCredentials = undefined;
   }
 }

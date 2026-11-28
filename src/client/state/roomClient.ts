@@ -3,10 +3,10 @@ import { createStore, type StoreApi } from 'zustand/vanilla'
 import { z } from 'zod'
 import { MeshTransport } from '../rtc'
 import { emptySnapshot, type MeshSettings, type MeshSnapshot } from '../rtc/types'
-import { readSession, readSettings, saveSettings, saveSession } from './preferences'
+import { readMembership, readSettings, saveMembership, saveSettings } from './preferences'
 import {
-  admissionSchema, ApiError, parseRoomId, request, roomResponse, sessionSchema,
-  socketMessage, turnResponse, type Admission, type Member, type RoomInfo, type Session,
+  admissionSchema, ApiError, parseRoomId, reconnectSchema, request, roomResponse,
+  socketMessage, type Admission, type Member, type Membership, type RoomInfo,
 } from './protocol'
 
 export interface CreateRoomInput {
@@ -25,7 +25,6 @@ export interface JoinRoomInput {
 interface ClientState {
   busy: boolean
   error: string | null
-  session: Pick<Session, 'userId' | 'expiresAt'> | null
   room: RoomInfo | null
   members: Member[]
   selfId: string | null
@@ -37,21 +36,16 @@ interface ClientState {
 
 interface Connection {
   id: string
-  resumeToken: string
-  username: string
+  membership: Membership
   socket?: WebSocket
   timer?: number
   attempt: number
   lastMuted?: boolean
 }
 
-const expiredMessage = '临时会话已过期，请重新登录。'
+const expiredMessage = '房间成员凭证已失效，请重新加入。'
 const disconnected = {
   room: null, members: [], selfId: null, status: 'idle' as const, mesh: null, media: emptySnapshot,
-}
-
-function publicSession(session: Session | null) {
-  return session ? { userId: session.userId, expiresAt: session.expiresAt } : null
 }
 
 function messageOf(cause: unknown) {
@@ -73,7 +67,6 @@ function validId(value: string) {
 }
 
 export class RoomClient {
-  private session: Session | null
   readonly store: StoreApi<ClientState>
   private active?: Connection
   private requests = new AbortController()
@@ -82,25 +75,22 @@ export class RoomClient {
 
   constructor(query: QueryClient) {
     this.query = query
-    const saved = readSession()
-    this.session = saved.session
     this.store = createStore<ClientState>(() => ({
-      ...disconnected, busy: false, error: saved.expired ? expiredMessage : null,
-      session: publicSession(saved.session), settings: readSettings(),
+      ...disconnected, busy: false, error: null, settings: readSettings(),
     }))
   }
 
   start() {
     this.requests = new AbortController()
-    this.watchExpiry()
+    try { sessionStorage.removeItem('meshchat.session.v1') } catch { /* Storage may be unavailable. */ }
     window.addEventListener('popstate', this.onNavigation)
     window.addEventListener('pagehide', this.onPageHide)
-    window.addEventListener('pageshow', this.watchExpiry)
+    window.addEventListener('pageshow', this.onPageShow)
+    void this.restore()
     return () => {
       window.removeEventListener('popstate', this.onNavigation)
       window.removeEventListener('pagehide', this.onPageHide)
-      window.removeEventListener('pageshow', this.watchExpiry)
-      clearTimeout(this.expiryTimer)
+      window.removeEventListener('pageshow', this.onPageShow)
       this.requests.abort()
       this.disconnect()
     }
@@ -114,50 +104,38 @@ export class RoomClient {
 
   private onPageHide = () => {
     // Close local devices on bfcache entry too. The server observes the socket close.
-    this.disconnect()
-  }
-
-  private watchExpiry = () => {
-    clearTimeout(this.expiryTimer)
-    if (!this.session) return
-    const remaining = this.session.expiresAt - Date.now()
-    if (remaining <= 0) this.expire()
-    else this.expiryTimer = window.setTimeout(this.watchExpiry, Math.min(remaining, 2_147_000_000))
-  }
-
-  private installSession(value: Session | null) {
-    this.session = value
-    saveSession(value)
-    this.store.setState({ session: publicSession(value) })
-    this.watchExpiry()
-  }
-
-  private expire() {
     this.requests.abort()
-    this.requests = new AbortController()
     this.disconnect()
-    this.installSession(null)
-    this.store.setState({ error: expiredMessage, busy: false })
   }
 
-  private token() {
-    if (!this.session) throw new Error('请先开始临时会话。')
-    if (this.session.expiresAt <= Date.now()) {
-      this.expire()
-      throw new Error(expiredMessage)
-    }
-    return this.session.token
+  private onPageShow = (event: PageTransitionEvent) => {
+    if (!event.persisted) return
+    this.requests = new AbortController()
+    void this.restore()
   }
 
-  private async api(path: string, method = 'GET', body?: unknown) {
-    const token = this.token()
+  private async restore() {
+    const id = parseRoomId(location.pathname)
+    if (!id || this.active || this.store.getState().busy) return
+    const membership = readMembership(id)
+    if (!membership) return
+    const signal = this.requests.signal
+    const stillHere = () => !signal.aborted && !this.active && parseRoomId(location.pathname) === id
     try {
-      return await request(path, method, token, body, this.requests.signal)
+      const resumed = reconnectSchema.parse(await request(roomPath(id) + '/reconnect', 'POST', membership.memberToken, undefined, signal))
+      if (stillHere() && !this.store.getState().busy) this.enter({ ...resumed, memberToken: membership.memberToken })
     } catch (cause) {
-      if (cause instanceof ApiError && cause.status === 401 && this.session?.token === token) {
-        this.expire()
-        throw new Error(expiredMessage, { cause })
-      }
+      if (!stillHere()) return
+      if (cause instanceof ApiError && [401, 404].includes(cause.status)) saveMembership(id, null)
+      else this.report(cause)
+    }
+  }
+
+  private async api(current: Connection, action: string, method: string, body?: unknown) {
+    try {
+      return await request(roomPath(current.id) + action, method, current.membership.memberToken, body, this.requests.signal)
+    } catch (cause) {
+      if (cause instanceof ApiError && [401, 404].includes(cause.status) && this.active === current) this.ended(cause.message)
       throw cause
     }
   }
@@ -182,27 +160,6 @@ export class RoomClient {
     }
   }
 
-  login = () => this.perform(async () => {
-    if (this.session && this.session.expiresAt > Date.now()) return
-    const result = await request('/api/auth/session', 'POST', undefined, {}, this.requests.signal)
-    this.installSession(sessionSchema.parse(result))
-  })
-
-  logout = () => this.perform(async () => {
-    const token = this.session?.token
-    const room = this.active
-    this.disconnect()
-    this.installSession(null)
-    this.query.removeQueries({ queryKey: ['room'] })
-    if (room) this.home()
-    if (!token) return
-    try {
-      if (room) await request(roomPath(room.id) + '/leave', 'POST', token, {})
-    } finally {
-      await request('/api/auth/session', 'DELETE', token)
-    }
-  })
-
   lookupRoom = async (value: string): Promise<RoomInfo> => {
     try {
       const id = validId(value)
@@ -219,25 +176,25 @@ export class RoomClient {
   createRoom = (input: CreateRoomInput) => this.perform(async () => {
     if (this.active) throw new Error('请先离开当前房间。')
     const { maxMembers, ...values } = input
-    const admission = await this.api('/api/rooms', 'POST', { ...values, maxParticipants: maxMembers })
+    const admission = await request('/api/rooms', 'POST', undefined, { ...values, maxParticipants: maxMembers }, this.requests.signal)
     this.enter(admissionSchema.parse(admission))
   })
 
   joinRoom = (input: JoinRoomInput) => this.perform(async () => {
     if (this.active) throw new Error('请先离开当前房间。')
     const { roomId, ...values } = input
-    const admission = await this.api(roomPath(validId(roomId)) + '/join', 'POST', values)
+    const admission = await request(roomPath(validId(roomId)) + '/join', 'POST', undefined, values, this.requests.signal)
     this.enter(admissionSchema.parse(admission))
   })
 
-  private enter({ room, self, resumeToken, ticket }: Admission) {
-    if (typeof RTCPeerConnection === 'undefined') throw new Error('此浏览器不支持 WebRTC，请使用较新版本的浏览器。')
-    const current: Connection = { id: room.id, resumeToken, username: self.username, attempt: 0 }
+  private enter({ room, self, memberToken, expiresAt, ticket }: Admission) {
+    const membership = { memberToken, expiresAt }
+    const current: Connection = { id: room.id, membership, attempt: 0 }
     this.active = current
     try {
+      if (typeof RTCPeerConnection === 'undefined') throw new Error('此浏览器不支持 WebRTC，请使用较新版本的浏览器。')
       const mesh = new MeshTransport({
         roomId: room.id, selfId: self.participantId, username: self.username, settings: this.store.getState().settings,
-        getTurn: async () => turnResponse.parse(await this.api('/api/turn/cloudflare/credentials', 'POST', { roomId: room.id })),
         sendSignal: (to, signal) => {
           if (this.active === current && current.socket?.readyState === WebSocket.OPEN) {
             current.socket.send(JSON.stringify({ type: 'signal', to, ...signal }))
@@ -254,12 +211,17 @@ export class RoomClient {
         room, members: [self], selfId: self.participantId, mesh, status: 'connecting', media: emptySnapshot,
       })
       this.openSocket(current, ticket)
+      saveMembership(room.id, membership)
+      this.expiryTimer = window.setTimeout(() => {
+        if (this.active === current) this.ended(expiredMessage)
+      }, Math.max(0, expiresAt - Date.now()))
       const path = '/room/' + room.id
       if (location.pathname !== path) history.pushState(null, '', path)
       void mesh.startMicrophone().catch(cause => { if (this.active === current) this.report(cause) })
     } catch (cause) {
       this.disconnect()
-      void this.api(roomPath(room.id) + '/leave', 'POST', {}).catch(() => {})
+      saveMembership(room.id, null)
+      void this.api(current, '/leave', 'POST').catch(() => {})
       throw cause
     }
   }
@@ -287,7 +249,6 @@ export class RoomClient {
           current.attempt = 0
           const self = message.participants.find(person => person.participantId === message.selfId)
           if (!self || message.room.id !== current.id) throw new Error('房间成员信息无效。')
-          current.username = self.username
           current.lastMuted = self.muted
           mesh?.setUsername(self.username)
           this.store.setState({
@@ -313,9 +274,9 @@ export class RoomClient {
       if (!live()) return
       clearTimeout(current.timer)
       current.socket = undefined
-      if (code === 4001) { this.expire(); return }
       const reasons: Record<number, string> = {
-        4003: '房主已将你移出房间。', 4004: '房主已关闭房间。', 4009: '此会话已在其他页面进入房间。',
+        4001: expiredMessage, 4003: '房主已将你移出房间。',
+        4004: '房主已关闭房间。', 4009: '此成员已在其他页面连接。',
       }
       if (reasons[code]) { this.ended(reasons[code]); return }
       this.store.setState({ status: 'reconnecting' })
@@ -331,11 +292,8 @@ export class RoomClient {
     current.timer = window.setTimeout(async () => {
       if (this.active !== current) return
       try {
-        const admission = admissionSchema.parse(await this.api(roomPath(current.id) + '/join', 'POST', {
-          username: current.username, resumeToken: current.resumeToken,
-        }))
+        const admission = reconnectSchema.parse(await this.api(current, '/reconnect', 'POST'))
         if (this.active !== current) return
-        current.resumeToken = admission.resumeToken
         this.openSocket(current, admission.ticket)
       } catch (cause) {
         if (this.active !== current) return
@@ -357,6 +315,7 @@ export class RoomClient {
     const current = this.active
     this.active = undefined
     if (!current) return
+    clearTimeout(this.expiryTimer)
     clearTimeout(current.timer)
     const socket = current.socket
     if (socket) {
@@ -373,6 +332,7 @@ export class RoomClient {
   }
 
   private ended(error: string) {
+    if (this.active) saveMembership(this.active.id, null)
     this.disconnect()
     this.home()
     this.store.setState({ error })
@@ -382,7 +342,10 @@ export class RoomClient {
     const current = this.active
     this.disconnect(Boolean(current))
     if (navigate) this.home()
-    if (current) await this.api(roomPath(current.id) + '/leave', 'POST', {})
+    if (current) {
+      saveMembership(current.id, null)
+      await this.api(current, '/leave', 'POST')
+    }
   }
 
   leaveRoom = () => this.perform(() => this.leave(true))
@@ -398,14 +361,20 @@ export class RoomClient {
   }
 
   rename = async (username: string) => this.command({ type: 'participant.update', username })
-  setLocked = async (locked: boolean) => this.command({ type: 'room.update', locked })
-  changePassword = async (password: string) => this.command({ type: 'room.update', password })
-  kick = async (participantId: string) => this.command({ type: 'participant.kick', participantId })
+  private manage = (action: string, method: string, body: object) => this.perform(async () => {
+    if (!this.active) throw new Error('请先加入房间。')
+    await this.api(this.active, action, method, body)
+  })
+
+  setLocked = (locked: boolean) => this.manage('', 'PATCH', { locked })
+  changePassword = (password: string) => this.manage('', 'PATCH', { password })
+  kick = (participantId: string) => this.manage('/kick', 'POST', { participantId })
 
   closeRoom = () => this.perform(async () => {
     if (!this.active) return
     const current = this.active
-    await this.api(roomPath(current.id), 'DELETE')
+    await this.api(current, '', 'DELETE')
+    saveMembership(current.id, null)
     if (current === this.active) this.disconnect()
     this.home()
     this.clearError()
@@ -414,7 +383,7 @@ export class RoomClient {
   inviteLink = async (): Promise<string> => {
     if (!this.active) throw new Error('请先加入房间。')
     try {
-      const data = await this.api(roomPath(this.active.id) + '/invites', 'POST', {})
+      const data = await this.api(this.active, '/invites', 'POST')
       return z.object({ url: z.string() }).parse(data).url
     } catch (cause) { this.report(cause); throw cause }
   }

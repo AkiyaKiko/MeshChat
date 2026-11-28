@@ -48,7 +48,7 @@ test("three browser sessions share a protected voice room and sync chat history"
   await alice.getByLabel("房间名称").fill("多人语音测试");
   await alice.getByLabel("房间内昵称").fill("Alice");
   await alice.getByLabel("房间密码").fill("mesh-test");
-  await alice.getByRole("button", { name: "登录并创建房间" }).click();
+  await alice.getByRole("dialog").getByRole("button", { name: "创建房间", exact: true }).click();
   await expect(alice.getByRole("heading", { name: "多人语音测试" })).toBeVisible();
   await expect(alice.getByText("信令已连接")).toBeVisible();
   await alice.getByRole("button", { name: "复制邀请链接" }).click();
@@ -60,7 +60,7 @@ test("three browser sessions share a protected voice room and sync chat history"
   const bob = await openClient(browser, link, true);
   await bob.getByLabel("房间内昵称").fill("Bob");
   await bob.getByLabel("房间密码").fill("wrong");
-  await bob.getByRole("button", { name: "登录并加入房间" }).click();
+  await bob.getByRole("dialog").getByRole("button", { name: "加入房间", exact: true }).click();
   await expect(bob.getByRole("alert")).toContainText("房间密码不正确");
   await bob.getByLabel("房间密码").fill("mesh-test");
   await bob.getByRole("dialog").getByRole("button", { name: "加入房间", exact: true }).click();
@@ -83,7 +83,7 @@ test("three browser sessions share a protected voice room and sync chat history"
   const carol = await openClient(browser, link);
   await carol.getByLabel("房间内昵称").fill("Carol");
   await carol.getByLabel("房间密码").fill("mesh-test");
-  await carol.getByRole("button", { name: "登录并加入房间" }).click();
+  await carol.getByRole("dialog").getByRole("button", { name: "加入房间", exact: true }).click();
   await expect(carol.getByRole("log").getByText("这条消息同时用于历史同步 👋", { exact: true })).toHaveCount(1, { timeout: 15_000 });
   await expect(carol.getByRole("button", { name: "成员详情 Bob" })).toContainText(/IPv[46] 直连|未知/);
   await carol.getByRole("combobox", { name: "界面语言" }).selectOption("ja");
@@ -104,6 +104,10 @@ test("three browser sessions share a protected voice room and sync chat history"
   await expect(bob.getByText("已连接 2 人")).toBeVisible();
   await send(bob, "重连后仍然可以聊天");
   await expect(alice.getByRole("log")).toContainText("重连后仍然可以聊天");
+  await bob.reload();
+  await expect(bob.getByText("信令已连接")).toBeVisible();
+  await expect(bob.getByRole("dialog")).toHaveCount(0);
+  await expect(alice.getByRole("button", { name: "成员详情 Bob" })).toHaveCount(1);
   await alice.getByRole("button", { name: "成员详情 Carol" }).click();
   await alice.getByRole("button", { name: "移出房间" }).click();
   await alice.getByRole("button", { name: "确认移出此成员" }).click();
@@ -117,50 +121,113 @@ test("three browser sessions share a protected voice room and sync chat history"
   await Promise.all([alice.context().close(), bob.context().close(), carol.context().close()]);
 });
 
-async function session(request: APIRequestContext) {
-  const result = await request.post("/api/auth/session");
+async function create(request: APIRequestContext, password?: string) {
+  const result = await request.post("/api/rooms", { data: { name: "API 测试", username: "房主", password } });
   expect(result.status()).toBe(201);
-  const { token } = await result.json();
-  return { Authorization: "Bearer " + token };
+  return result.json();
 }
 
-test("server enforces 20 participants and checks permissions", async ({ request, baseURL }) => {
-  const owner = await session(request);
-  const creation = await request.post("/api/rooms", { headers: owner, data: { name:"容量测试", username:"房主" } });
-  expect(creation.status()).toBe(201);
-  const { room, ticket } = await creation.json();
-  const url = "/api/rooms/" + room.id;
-  // Unused WebSocket tickets reserve seats to avoid over-admission during concurrent joins.
-  const guest = await session(request);
-  expect((await request.delete(url, { headers: guest })).status()).toBe(403);
-  expect((await request.post("/api/turn/cloudflare/credentials", { headers: guest, data: { roomId: room.id } })).status()).toBe(403);
-  const joins = await Promise.all(Array.from({ length: 20 }, async (_, i) => request.post(url + "/join", {
-    headers: i === 0 ? guest : await session(request), data: { username: "成员 " + i },
-  })));
+const bearer = (memberToken: string) => ({ Authorization: "Bearer " + memberToken });
+
+function socketFor(baseURL: string | undefined, id: string, ticket: string) {
+  const url = new URL("/ws/rooms/" + id, baseURL);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  return new WebSocket(url, ["meshchat", ticket]);
+}
+
+const closeCode = (socket: WebSocket) => new Promise<number>(resolve => {
+  socket.addEventListener("close", e => resolve(e.code), { once: true });
+});
+
+test("reserves 20 seats and transfers ownership when the host leaves", async ({ request, baseURL }) => {
+  const owner = await create(request);
+  const url = "/api/rooms/" + owner.room.id;
+  const joins = await Promise.all(Array.from({ length: 20 }, (_, i) =>
+    request.post(url + "/join", { data: { username: "成员 " + i } })));
   expect(joins.map(r => r.status()).sort()).toEqual([...Array(19).fill(200), 409]);
-  const guests = await Promise.all(joins.filter(entry => entry.ok()).map(async entry => (await entry.json()).ticket));
-  const ws = new URL("/ws/rooms/" + room.id, baseURL);
-  ws.protocol = ws.protocol === "https:" ? "wss:" : "ws:";
-  const sockets = [ticket, ...guests].map(item => new WebSocket(ws, ["meshchat", item]));
+  const guests = await Promise.all(joins.filter(r => r.ok()).map(r => r.json()));
+  const admissions = [owner, ...guests];
+  expect(new Set(admissions.map(a => a.self.userId)).size).toBe(20);
+  expect(new Set(admissions.map(a => a.memberToken)).size).toBe(20);
+  for (const admission of admissions) {
+    expect(admission.memberToken).toMatch(/^[a-f0-9]{64}$/);
+    expect(admission.memberToken).not.toBe(admission.ticket);
+    expect(admission.memberToken).not.toBe(admission.self.userId);
+  }
+  const sockets = admissions.map(a => socketFor(baseURL, owner.room.id, a.ticket));
   try {
     await expect.poll(async () => (await (await request.get(url)).json()).room.participantCount).toBe(20);
-    const ownerClosed = new Promise<number>(resolve => sockets[0].addEventListener("close", e => resolve(e.code), { once: true }));
-    await request.delete("/api/auth/session", { headers: owner });
-    await expect(ownerClosed).resolves.toBe(1000);
-    expect((await request.post(url + "/join", { headers: owner, data: { username: "房主" } })).status()).toBe(401);
-    await expect.poll(async () => (await (await request.get(url)).json()).room.participantCount).toBe(19);
+    const replay = socketFor(baseURL, owner.room.id, owner.ticket);
+    expect(await closeCode(replay)).toBe(1006);
+    expect((await request.delete(url, { headers: bearer(guests[0].memberToken) })).status()).toBe(403);
+    const ownerClosed = closeCode(sockets[0]);
+    expect((await request.post(url + "/leave", { headers: bearer(owner.memberToken) })).status()).toBe(200);
+    expect(await ownerClosed).toBe(1000);
+    expect((await request.post(url + "/reconnect", { headers: bearer(owner.memberToken) })).status()).toBe(401);
+    const { room } = await (await request.get(url)).json();
+    expect(room.participantCount).toBe(19);
+    const successor = guests.find(g => g.self.participantId === room.ownerId);
+    expect(successor).toBeDefined();
+    expect((await request.delete(url, { headers: bearer(successor.memberToken) })).status()).toBe(200);
   } finally {
     for (const socket of sockets) socket.close();
   }
 });
 
+test("isolates room tokens and applies password or lock changes to new admissions", async ({ request, baseURL }) => {
+  const owner = await create(request, "original");
+  const other = await create(request);
+  const url = "/api/rooms/" + owner.room.id;
+  const socket = socketFor(baseURL, owner.room.id, owner.ticket);
+  try {
+    await expect.poll(async () => (await (await request.get(url)).json()).room.participantCount).toBe(1);
+    const auth = bearer(owner.memberToken);
+    const forged = { username: "房主", userId: owner.self.userId, role: "owner", owner: true };
+    expect((await request.patch(url, { headers: bearer(other.memberToken), data: { locked: true } })).status()).toBe(401);
+    expect((await request.delete(url + "?memberToken=ignored")).status()).toBe(401);
+    expect((await request.patch(url, { headers: { "X-User": owner.self.userId, ...bearer("0".repeat(64)) }, data: { locked: true } })).status()).toBe(401);
+    expect((await request.post(url + "/join", { data: forged })).status()).toBe(403);
+    const pending = await (await request.post(url + "/join", { data: { ...forged, password: "original" } })).json();
+    expect(pending.self.userId).not.toBe(owner.self.userId);
+    expect(pending.room.ownerId).toBe(owner.self.participantId);
+    expect((await request.patch(url, { headers: auth, data: { password: "updated" } })).status()).toBe(200);
+    expect((await request.post(url + "/reconnect", { headers: bearer(pending.memberToken) })).status()).toBe(401);
+    expect((await request.post(url + "/join", { data: { ...forged, password: "original" } })).status()).toBe(403);
+    expect((await request.post(url + "/join", { data: { ...forged, password: "updated" } })).status()).toBe(200);
+    expect((await request.patch(url, { headers: auth, data: { locked: true } })).status()).toBe(200);
+    expect((await request.post(url + "/join", { data: { ...forged, password: "updated" } })).status()).toBe(423);
+  } finally {
+    socket.close();
+  }
+});
+
 test("empty room expires after the rejoin window", async ({ request }) => {
-  const headers = await session(request);
-  const creation = await request.post("/api/rooms", { headers, data: { name:"空房清理", username:"房主" } });
-  expect(creation.status()).toBe(201);
-  const { room } = await creation.json();
-  const url = "/api/rooms/" + room.id;
-  expect((await request.post(url + "/leave", { headers, data: {} })).ok()).toBe(true);
+  const owner = await create(request);
+  const url = "/api/rooms/" + owner.room.id;
+  expect((await request.post(url + "/leave", { headers: bearer(owner.memberToken) })).ok()).toBe(true);
   expect((await request.get(url)).ok()).toBe(true);
   await expect.poll(async () => (await request.get(url)).status(), { intervals: [5000], timeout: 52_000 }).toBe(404);
+});
+
+test("custom TURN gathers a real relay candidate without sending credentials to the Worker", async ({ page }) => {
+  const { PLAYWRIGHT_TURN_URL: url, PLAYWRIGHT_TURN_USERNAME: username, PLAYWRIGHT_TURN_PASSWORD: password } = process.env;
+  test.skip(!url || !username || !password, "Requires a local TURN test server");
+  await page.goto("/");
+  await page.getByRole("button", { name: "创建房间", exact: true }).click();
+  await page.getByLabel("房间名称").fill("中继测试");
+  await page.getByRole("dialog").getByRole("button", { name: "创建房间", exact: true }).click();
+  await expect(page.getByText("信令已连接")).toBeVisible();
+  const requests: string[] = [];
+  page.on("request", request => requests.push(request.url() + (request.postData() ?? "")));
+  await page.getByRole("button", { name: "偏好设置", exact: true }).click();
+  await page.getByRole("button", { name: "网络", exact: true }).click();
+  const probe = page.getByRole("button", { name: "应用并测试 TURN" });
+  await expect(probe).toBeDisabled();
+  await page.getByLabel("TURN 地址").fill(`${url}, turns:127.0.0.1:5349`);
+  await page.getByLabel("TURN 用户名").fill(username!);
+  await page.getByLabel("TURN 密码").fill(password!);
+  await probe.click();
+  await expect(page.getByRole("status")).toContainText("已成功获取 TURN 中继候选地址", { timeout: 15_000 });
+  expect(requests).toEqual([]);
+  expect(await page.evaluate(() => localStorage.getItem("meshchat.settings.v1"))).not.toMatch(/turnUrl|turnPassword|turnUsername/);
 });

@@ -1,12 +1,11 @@
 import { z } from 'zod'
 import type { Language } from '../i18n'
 
-export const sessionSchema = z.object({
-  token: z.string().min(1),
-  userId: z.string().min(1),
+export const membershipSchema = z.object({
+  memberToken: z.string().regex(/^[a-f0-9]{64}$/),
   expiresAt: z.number().positive(),
 })
-export type Session = z.infer<typeof sessionSchema>
+export type Membership = z.infer<typeof membershipSchema>
 
 const roomSchema = z.object({
   id: z.string(),
@@ -22,19 +21,19 @@ const roomSchema = z.object({
 export type RoomInfo = z.output<typeof roomSchema>
 
 const memberSchema = z.object({
+  userId: z.string(),
   participantId: z.string(),
   username: z.string(),
   muted: z.boolean(),
   connectionId: z.string().optional(),
-}).transform(member => ({
-  ...member, userId: member.participantId.slice(member.participantId.lastIndexOf(':') + 1),
-}))
+})
 export type Member = z.output<typeof memberSchema>
 
 export const roomResponse = z.object({ room: roomSchema })
-export const admissionSchema = z.object({
-  room: roomSchema, self: memberSchema, ticket: z.string().min(1), resumeToken: z.string().min(1),
+export const reconnectSchema = z.object({
+  room: roomSchema, self: memberSchema, ticket: z.string().min(1), expiresAt: membershipSchema.shape.expiresAt,
 })
+export const admissionSchema = reconnectSchema.extend({ memberToken: membershipSchema.shape.memberToken })
 export type Admission = z.output<typeof admissionSchema>
 
 export const socketMessage = z.discriminatedUnion('type', [
@@ -53,14 +52,6 @@ export const socketMessage = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('error'), message: z.string() }),
 ])
-
-export const turnResponse = z.object({
-  expiresAt: z.number().positive(),
-  iceServers: z.array(z.object({
-    urls: z.union([z.string(), z.array(z.string())]),
-    username: z.string().optional(), credential: z.string().optional(),
-  })),
-})
 
 export class ApiError extends Error {
   readonly status: number

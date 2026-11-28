@@ -1,6 +1,0 @@
-# Replace the placeholder with the output of:
-# node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
-SESSION_SECRET=
-# Optional Cloudflare Realtime TURN credentials
-TURN_KEY_ID=
-TURN_KEY_API_TOKEN=

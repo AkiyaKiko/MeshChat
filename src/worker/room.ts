@@ -1,15 +1,18 @@
 import { DurableObject } from 'cloudflare:workers'
-import { ApiError, SerialQueue, checkPassword, errorResponse, fail, hashPassword, jsonObject, label, passwordInput } from './security'
-import type { PasswordHash, Session } from './security'
+import { ApiError, SerialQueue, checkPassword, errorResponse, fail, hashMemberToken, hashPassword, jsonObject, label, newMemberToken, passwordInput, readMemberToken } from './security'
+import type { PasswordHash } from './security'
 
 const GRACE = 45000
 const TICKET_LIFETIME = 30000
+const MEMBER_LIFETIME = 8 * 60 * 60 * 1000
+const INVALID_MEMBER = '房间成员凭证已失效，请重新加入。'
 
 interface Grant {
   username: string
   muted: boolean
   expiresAt: number
-  resumeToken: string
+  tokenHash: string
+  hasConnected?: true
   ticket?: string
   ticketUntil?: number
   connection?: string
@@ -29,6 +32,11 @@ interface Room {
 
 interface Attachment { userId: string, connection: string }
 type Data = Record<string, unknown>
+
+async function readBody(request: Request) {
+  try { return jsonObject(await request.json()) }
+  catch { throw new ApiError(400, '请提交有效的 JSON 对象。') }
+}
 
 function signalPayload(message: Data) {
   if (message.description !== undefined) {
@@ -64,13 +72,17 @@ export class RoomDurableObject extends DurableObject<Env> {
       // A runtime restart can close sockets before a close callback was delivered.
       let changed = false
       for (const [userId, grant] of Object.entries(this.state.grants)) {
-        if (grant.connection && !this.socket(userId)) {
+        if (!grant.tokenHash) {
+          // Previously issued grants cannot authenticate in the new model.
+          this.disconnect(userId, 4001, 'Membership ended')
+          changed = true
+        } else if (grant.connection && !this.socket(userId)) {
           delete grant.connection
           grant.offlineUntil = Date.now() + GRACE
           changed = true
         }
       }
-      if (changed) await this.save()
+      await this.sweep(changed)
     })
   }
 
@@ -84,7 +96,7 @@ export class RoomDurableObject extends DurableObject<Env> {
   }
 
   private participant(userId: string, grant: Grant) {
-    return { participantId: `${this.room.id}:${userId}`, username: grant.username, muted: grant.muted, connectionId: grant.connection }
+    return { userId, participantId: `${this.room.id}:${userId}`, username: grant.username, muted: grant.muted, connectionId: grant.connection }
   }
 
   private info() {
@@ -144,7 +156,7 @@ export class RoomDurableObject extends DurableObject<Env> {
     let changed = false
     for (const [id, grant] of Object.entries(this.room.grants)) {
       if (grant.expiresAt <= now || !grant.connection && grant.offlineUntil <= now) {
-        this.disconnect(id, 4001, 'Session expired')
+        this.disconnect(id, 4001, 'Membership ended')
         changed = true
       } else if (grant.ticketUntil && grant.ticketUntil <= now) {
         delete grant.ticket
@@ -156,37 +168,51 @@ export class RoomDurableObject extends DurableObject<Env> {
     if (changed) this.snapshots()
   }
 
-  private async admit(session: Session, data: Data, create: boolean) {
+  private async admit(data: Data, create: boolean) {
     const username = label(data.username, 24, '昵称')
     const password = passwordInput(data.password)
     const now = Date.now()
+    const userId = crypto.randomUUID()
+    const memberToken = newMemberToken()
+    const grant: Grant = { username, muted: true, expiresAt: now + MEMBER_LIFETIME, tokenHash: await hashMemberToken(memberToken), offlineUntil: now + GRACE }
     if (create) {
       if (this.state) throw new ApiError(409, '房间已存在。')
       const name = label(data.name, 64, '房间名')
       const capacity = data.maxParticipants ?? 20
       if (typeof capacity !== 'number' || !Number.isInteger(capacity) || capacity < 1 || capacity > 20) throw new ApiError(400, '房间人数需在 1–20 之间。')
-      this.state = { id: this.ctx.id.name!, owner: session.userId, locked: false, password: await hashPassword(password), name, maxParticipants: capacity, grants: {}, emptyUntil: now + GRACE }
-    }
-    const room = this.room
-    const previous = room.grants[session.userId]
-    const resuming = previous && data.resumeToken === previous.resumeToken
-    if (!create && session.userId !== room.owner && !resuming) {
+      this.state = { id: this.ctx.id.name!, owner: userId, locked: false, password: await hashPassword(password), name, maxParticipants: capacity, grants: {} }
+    } else {
+      const room = this.room
       if (room.locked) throw new ApiError(423, '房间已锁定。')
       if (room.password && (!password || !await checkPassword(password, room.password))) throw new ApiError(403, '房间密码不正确。')
     }
-    const occupied = Object.entries(room.grants).filter(([id, grant]) => id !== session.userId && (grant.connection || (grant.ticketUntil ?? 0) > now))
-    if (occupied.length >= room.maxParticipants) throw new ApiError(409, '房间人数已满。')
-    const ticket = crypto.randomUUID()
-    const grant: Grant = {
-      ...previous, username, muted: previous?.muted ?? true, expiresAt: session.expiresAt,
-      resumeToken: previous?.resumeToken ?? crypto.randomUUID(), ticket, ticketUntil: now + TICKET_LIFETIME, offlineUntil: now + GRACE,
-    }
-    room.grants[session.userId] = grant
+    const ticket = this.issueTicket(userId, grant)
+    const room = this.room
+    room.grants[userId] = grant
     // Keep at most one roomful of disconnected resume grants during heavy churn.
     const offline = Object.entries(room.grants).filter(([, g]) => !g.connection && !g.ticket).sort((a, b) => a[1].offlineUntil - b[1].offlineUntil)
     for (const [id] of offline.slice(0, Math.max(0, offline.length - room.maxParticipants))) delete room.grants[id]
     await this.save()
-    return Response.json({ room: this.info(), self: this.participant(session.userId, grant), ticket, resumeToken: grant.resumeToken }, { status: create ? 201 : 200 })
+    return Response.json({ room: this.info(), self: this.participant(userId, grant), ticket, expiresAt: grant.expiresAt, memberToken }, { status: create ? 201 : 200 })
+  }
+
+  private issueTicket(userId: string, grant: Grant) {
+    const now = Date.now()
+    const occupied = Object.entries(this.room.grants).filter(([id, other]) => id !== userId && (other.connection || (other.ticketUntil ?? 0) > now))
+    if (occupied.length >= this.room.maxParticipants) throw new ApiError(409, '房间人数已满。')
+    grant.ticket = crypto.randomUUID()
+    grant.ticketUntil = Math.min(now + TICKET_LIFETIME, grant.expiresAt, grant.connection ? Infinity : grant.offlineUntil)
+    return grant.ticket
+  }
+
+  private async authenticate(request: Request) {
+    const tokenHash = await hashMemberToken(readMemberToken(request))
+    const member = Object.entries(this.room.grants).find(([, grant]) => grant.tokenHash === tokenHash)
+    const now = Date.now()
+    if (!member || member[1].expiresAt <= now || !member[1].connection && member[1].offlineUntil <= now) {
+      throw new ApiError(401, INVALID_MEMBER)
+    }
+    return member
   }
 
   private async upgrade(request: Request) {
@@ -200,6 +226,7 @@ export class RoomDurableObject extends DurableObject<Env> {
     const pair = new WebSocketPair()
     const connection = crypto.randomUUID()
     grant.connection = connection
+    grant.hasConnected = true
     delete grant.ticket
     delete grant.ticketUntil
     this.ctx.acceptWebSocket(pair[1], [userId])
@@ -216,24 +243,50 @@ export class RoomDurableObject extends DurableObject<Env> {
         const action = new URL(request.url).pathname
         if (action === '/info') return Response.json({ room: this.info() })
         if (action === '/socket') return await this.upgrade(request)
-        const session = { userId: request.headers.get('X-User')!, expiresAt: Number(request.headers.get('X-Expires')) }
-        if (action === '/create' || action === '/join') return await this.admit(session, jsonObject(await request.json()), action === '/create')
+        if (action === '/create' || action === '/join') return await this.admit(await readBody(request), action === '/create')
+        const [userId, grant] = await this.authenticate(request)
+        if (action === '/reconnect') {
+          const ticket = this.issueTicket(userId, grant)
+          await this.save()
+          return Response.json({ room: this.info(), self: this.participant(userId, grant), ticket, expiresAt: grant.expiresAt })
+        }
         if (action === '/leave') {
-          if (this.state?.grants[session.userId]) {
-            this.disconnect(session.userId, 1000, 'Left room')
-            await this.save()
-            this.snapshots()
-          }
+          this.disconnect(userId, 1000, 'Left room')
+          await this.save()
+          this.snapshots()
           return Response.json({ ok: true })
         }
-        if (!this.room.grants[session.userId]?.connection) throw new ApiError(403, '请先进入房间。')
+        if (!grant.connection) throw new ApiError(403, '请先进入房间。')
+        if (action === '/member') return Response.json({ ok: true })
+        if (this.room.owner !== userId) throw new ApiError(403, '仅房主可管理房间。')
         if (action === '/close') {
-          if (this.room.owner !== session.userId) throw new ApiError(403, '仅房主可关闭房间。')
           await this.destroy()
-        } else if (action !== '/member') throw new ApiError(404, '接口不存在。')
+          return Response.json({ ok: true })
+        }
+        const data = await readBody(request)
+        if (action === '/settings') await this.updateRoom(data)
+        else if (action === '/kick') {
+          const target = this.target(data.participantId)
+          if (!this.room.grants[target] || target === userId) throw new ApiError(400, '无法移除此成员。')
+          this.disconnect(target, 4003, 'Removed by owner')
+        } else throw new ApiError(404, '接口不存在。')
+        await this.save()
+        this.snapshots()
         return Response.json({ ok: true })
       } catch (error) { return errorResponse(error) }
     })
+  }
+
+  private async updateRoom(data: Data) {
+    if (data.locked !== undefined && typeof data.locked !== 'boolean') throw new ApiError(400, '锁定状态无效。')
+    if (data.password !== undefined) this.room.password = await hashPassword(passwordInput(data.password))
+    if (typeof data.locked === 'boolean') this.room.locked = data.locked
+    if (data.password !== undefined || data.locked === true) {
+      // Revoke pending new admissions that passed the old access rules.
+      for (const [id, grant] of Object.entries(this.room.grants)) {
+        if (!grant.hasConnected) delete this.room.grants[id]
+      }
+    }
   }
 
   private async handleMessage(ws: WebSocket, message: string | ArrayBuffer) {
@@ -254,29 +307,11 @@ export class RoomDurableObject extends DurableObject<Env> {
       this.socket(to)?.send(JSON.stringify({ type: 'signal', from: `${this.room.id}:${userId}`, ...signalPayload(data) }))
       return
     }
-    if (data.type === 'participant.update') {
-      const username = data.username === undefined ? grant.username : label(data.username, 24, '昵称')
-      if (data.muted !== undefined && typeof data.muted !== 'boolean') throw new ApiError(400, '麦克风状态无效。')
-      grant.username = username
-      if (typeof data.muted === 'boolean') grant.muted = data.muted
-    } else {
-      if (this.room.owner !== userId) throw new ApiError(403, '仅房主可管理房间。')
-      if (data.type === 'participant.kick') {
-        const target = this.target(data.participantId)
-        if (!this.room.grants[target] || target === userId) throw new ApiError(400, '无法移除此成员。')
-        this.disconnect(target, 4003, 'Removed by owner')
-      } else if (data.type === 'room.update') {
-        if (data.locked !== undefined && typeof data.locked !== 'boolean') throw new ApiError(400, '锁定状态无效。')
-        if (data.password !== undefined) this.room.password = await hashPassword(passwordInput(data.password))
-        if (typeof data.locked === 'boolean') this.room.locked = data.locked
-        if (data.password !== undefined || data.locked === true) {
-          for (const [id, other] of Object.entries(this.room.grants)) {
-            if (!other.connection) delete this.room.grants[id]
-            else { delete other.ticket; delete other.ticketUntil }
-          }
-        }
-      } else throw new ApiError(400, '不支持的信令类型。')
-    }
+    if (data.type !== 'participant.update') throw new ApiError(400, '不支持的信令类型。')
+    const username = data.username === undefined ? grant.username : label(data.username, 24, '昵称')
+    if (data.muted !== undefined && typeof data.muted !== 'boolean') throw new ApiError(400, '麦克风状态无效。')
+    grant.username = username
+    if (typeof data.muted === 'boolean') grant.muted = data.muted
     await this.save()
     this.snapshots()
   }

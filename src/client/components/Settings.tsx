@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { AudioLines, Mic, Network, ShieldCheck } from "lucide-react";
 import type { MeshChat } from "../state/useMeshChat";
 import type { MeshSettings } from "../rtc/types";
+import { customTurnServer } from "../rtc/turn";
 import type { SettingsTab } from "./Lobby";
 import { policyName } from "./connectionLabels";
 import { Button } from "./ui/Button";
@@ -82,11 +83,15 @@ export function Settings({ app, initialTab, onDone }: { app: MeshChat; initialTa
     return () => { mounted.current = false; navigator.mediaDevices?.removeEventListener("devicechange", refreshDevices); };
   }, [refreshDevices]);
   const edit = <K extends keyof MeshSettings>(key: K, value: MeshSettings[K]) => setDraft(s => ({ ...s, [key]: value }));
+  function validateTurn() {
+    try { customTurnServer(draft); return true; }
+    catch (cause) { setFeedback(cause instanceof Error ? cause.message : "TURN 服务测试失败。"); return false; }
+  }
   const canSelectOutput = typeof HTMLMediaElement !== "undefined" && ("setSinkId" in HTMLMediaElement.prototype || (typeof AudioContext !== "undefined" && "setSinkId" in AudioContext.prototype));
   const deviceOptions = (kind: MediaDeviceKind) => devices.filter(d => d.kind === kind && d.deviceId && d.deviceId !== "default").map((d, i) => <option value={d.deviceId} key={d.deviceId}>{d.label || t("设备 {count}", { count: i + 1 })}</option>);
   return <>
     <div className="settings-tabs">{([["audio",t("音频"),AudioLines],["network",t("网络"),Network],["privacy",t("隐私"),ShieldCheck]] as const).map(([id,label,Icon]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => { setTab(id); setFeedback(""); }}><Icon size={16} />{label}</button>)}</div>
-    <form className="form-stack" onSubmit={async e => { e.preventDefault(); setWorking(true); try { await app.updateSettings(draft); onDone(); } catch { setFeedback("设置未能全部应用，请检查所选设备或 TURN 配置。"); } finally { if (mounted.current) setWorking(false); } }}>
+    <form className="form-stack" onSubmit={async e => { e.preventDefault(); if (!validateTurn()) { setTab("network"); return; } setWorking(true); try { await app.updateSettings(draft); onDone(); } catch { setFeedback("设置未能全部应用，请检查所选设备或 TURN 配置。"); } finally { if (mounted.current) setWorking(false); } }}>
       {tab === "audio" && <>
         <div className="field-pair"><label>{t("麦克风")}<select value={draft.inputDevice} onChange={e => edit("inputDevice", e.target.value)}><option value="">{t("系统默认")}</option>{deviceOptions("audioinput")}</select></label>
           <label>{t("输出设备")}<select disabled={!canSelectOutput} value={draft.outputDevice} onChange={e => edit("outputDevice", e.target.value)}><option value="">{canSelectOutput ? t("系统默认") : t("由系统控制")}</option>{deviceOptions("audiooutput")}</select></label></div>
@@ -100,11 +105,12 @@ export function Settings({ app, initialTab, onDone }: { app: MeshChat; initialTa
         {draft.bitrate === "custom" && <label>{t("目标码率（16–64 Kbps）")}<input type="number" min={16} max={64} required value={draft.customKbps || ""} onChange={e => edit("customKbps", e.target.valueAsNumber || 0)} /></label>}
       </>}
       {tab === "network" && <>
-        {import.meta.env.DEV && <p className="form-note">{t("本地开发模式使用直连，可按需配置自定义 TURN。")}</p>}
         <label>{t("直连失败时")}<select value={draft.relayPolicy} onChange={e => edit("relayPolicy",e.target.value as MeshSettings["relayPolicy"])}>{Object.entries(policyName).map(([id,name]) => <option key={id} value={id}>{t(name)}</option>)}</select></label>
-        <label>{t("中继服务")}<select value={draft.relayProvider} onChange={e => edit("relayProvider",e.target.value as MeshSettings["relayProvider"])}><option value="cloudflare">Cloudflare Realtime TURN</option><option value="custom">{t("自定义 TURN")}</option></select></label>
-        {draft.relayProvider === "custom" && <><label>{t("TURN 地址")}<input autoComplete="off" required placeholder="turns:turn.example.com:5349" value={draft.turnUrl} onChange={e => edit("turnUrl",e.target.value)} pattern="turns?:.+" /></label><div className="field-pair"><label>{t("TURN 用户名")}<input autoComplete="off" value={draft.turnUsername} onChange={e => edit("turnUsername",e.target.value)} /></label><label>{t("TURN 密码")}<input type="password" autoComplete="off" value={draft.turnPassword} onChange={e => edit("turnPassword",e.target.value)} /></label></div></>}
-        {app.mesh ? <Button type="button" variant="secondary" disabled={working} onClick={async () => {
+        <p className="form-note"><strong>{t("自定义 TURN")}</strong><br />{t("未填写自定义 TURN 地址时，只会尝试直连。")}</p>
+        <label>{t("TURN 地址")}<input autoComplete="off" placeholder="turn:turn.example.com:3478, turns:turn.example.com:5349" value={draft.turnUrl} onChange={e => edit("turnUrl",e.target.value)} /></label>
+        <div className="field-pair"><label>{t("TURN 用户名")}<input autoComplete="off" value={draft.turnUsername} onChange={e => edit("turnUsername",e.target.value)} /></label><label>{t("TURN 密码")}<input type="password" autoComplete="off" value={draft.turnPassword} onChange={e => edit("turnPassword",e.target.value)} /></label></div>
+        {app.mesh ? <Button type="button" variant="secondary" disabled={working || !draft.turnUrl.trim()} onClick={async () => {
+          if (!validateTurn()) return;
           setWorking(true); setFeedback("正在测试 TURN 候选地址…");
           try { await app.updateSettings(draft); const ok = await app.mesh?.testTurn(); setFeedback(ok ? "已成功获取 TURN 中继候选地址。" : "未获得中继候选地址，请检查凭证或网络。"); }
           catch (cause) { setFeedback(cause instanceof Error ? cause.message : "TURN 服务测试失败。"); } finally { setWorking(false); }

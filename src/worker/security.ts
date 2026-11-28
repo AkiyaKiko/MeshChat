@@ -1,8 +1,3 @@
-export interface Session {
-  userId: string
-  expiresAt: number
-}
-
 export class ApiError extends Error {
   constructor(public readonly status: number, message: string) { super(message) }
 }
@@ -17,25 +12,18 @@ const encoder = new TextEncoder()
 const hex = (bytes: ArrayBuffer) => Array.from(new Uint8Array(bytes), n => n.toString(16).padStart(2, '0')).join('')
 const fromHex = (value: string) => Uint8Array.from(value.match(/../g) ?? [], byte => parseInt(byte, 16))
 
-async function hmac(secret: string) {
-  if (!secret || encoder.encode(secret).length < 32) throw new ApiError(503, '服务器尚未配置有效的会话密钥。')
-  return crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'])
+export function newMemberToken() {
+  return hex(crypto.getRandomValues(new Uint8Array(32)).buffer)
 }
 
-export async function issueSession(secret: string) {
-  const userId = crypto.randomUUID()
-  const expiresAt = Date.now() + 8 * 60 * 60 * 1000
-  const claims = `v1.${userId}.${expiresAt}`
-  const signature = await crypto.subtle.sign('HMAC', await hmac(secret), encoder.encode(claims))
-  return { userId, expiresAt, token: `${claims}.${hex(signature)}` }
+export async function hashMemberToken(token: string) {
+  return hex(await crypto.subtle.digest('SHA-256', encoder.encode(token)))
 }
 
-export async function verifySession(secret: string, header: string | undefined): Promise<Session> {
-  const match = /^Bearer (v1\.([a-f0-9-]{36})\.(\d{13}))\.([a-f0-9]{64})$/.exec(header ?? '')
-  if (!match || Number(match[3]) <= Date.now() || !await crypto.subtle.verify(
-    'HMAC', await hmac(secret), fromHex(match[4]), encoder.encode(match[1]),
-  )) throw new ApiError(401, '临时会话已失效，请重新登录。')
-  return { userId: match[2], expiresAt: Number(match[3]) }
+export function readMemberToken(request: Request) {
+  const match = /^Bearer ([a-f0-9]{64})$/i.exec(request.headers.get('Authorization') ?? '')
+  if (!match) throw new ApiError(401, '房间成员凭证已失效，请重新加入。')
+  return match[1]
 }
 
 export type PasswordHash = { salt: string, verifier: string }
@@ -73,7 +61,7 @@ export function passwordInput(value: unknown) {
   return value
 }
 
-// Serialize operations that cross a Web Crypto or another object's async boundary.
+// Keep room operations ordered while awaiting storage and Web Crypto.
 export class SerialQueue {
   private tail: Promise<unknown> = Promise.resolve()
   run<T>(operation: () => Promise<T>): Promise<T> {

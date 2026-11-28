@@ -17,7 +17,6 @@ export interface MeshSettings {
   bitrate: 'adaptive' | 'economy' | 'standard' | 'clear' | 'high' | 'custom';
   customKbps: number;
   relayPolicy: 'direct' | 'ask' | 'auto';
-  relayProvider: 'cloudflare' | 'custom';
   turnUrl: string;
   turnUsername: string;
   turnPassword: string;
@@ -28,7 +27,7 @@ export const defaultSettings: MeshSettings = {
   inputDevice: '', outputDevice: '', inputVolume: 1, outputVolume: 1,
   echoCancellation: true, noiseSuppression: true, autoGainControl: true,
   pushToTalk: false, membershipSounds: true, bitrate: 'adaptive', customKbps: 32,
-  relayPolicy: 'ask', relayProvider: 'cloudflare', turnUrl: '',
+  relayPolicy: 'ask', turnUrl: '',
   turnUsername: '', turnPassword: '', shareHistory: true,
 };
 
@@ -86,7 +85,6 @@ export interface MeshOptions {
   username: string;
   settings: MeshSettings;
   sendSignal: (to: string, signal: Signal) => void;
-  getTurn: () => Promise<{ iceServers: RTCIceServer[]; expiresAt: number }>;
   onChange: (snapshot: MeshSnapshot) => void;
   onError: (message: string) => void;
 }

@@ -1,13 +1,10 @@
 import { Hono } from 'hono'
 import type { Context } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
-import { ApiError, errorResponse, fail, issueSession, jsonObject, verifySession } from './security'
-import type { Session } from './security'
+import { ApiError, errorResponse, fail } from './security'
 export { RoomDurableObject } from './room'
-export { SessionGuard } from './session'
 
-type Bindings = Env & { TURN_KEY_ID?: string, TURN_KEY_API_TOKEN?: string }
-type Worker = { Bindings: Bindings }
+type Worker = { Bindings: Env }
 const app = new Hono<Worker>()
 
 function roomId(input: unknown) {
@@ -17,21 +14,8 @@ function roomId(input: unknown) {
   return input
 }
 
-function authenticate(c: Context<Worker>) {
-  return verifySession(c.env.SESSION_SECRET, c.req.header('Authorization'))
-}
-
-async function readBody(c: Context<Worker>) {
-  try { return jsonObject(await c.req.json()) }
-  catch { throw new ApiError(400, '请提交有效的 JSON 对象。') }
-}
-
-function forward(env: Bindings, session: Session, path: string, data?: Record<string, unknown>) {
-  return env.SESSIONS.getByName(session.userId).fetch('https://session' + path, {
-    method: 'POST',
-    headers: { 'X-User': session.userId, 'X-Expires': String(session.expiresAt), 'Content-Type': 'application/json' },
-    body: data ? JSON.stringify(data) : undefined,
-  })
+function forward(c: Context<Worker>, id: string, action: string) {
+  return c.env.ROOMS.getByName(id).fetch(new Request('https://room' + action, c.req.raw))
 }
 
 async function limit(c: Context<Worker>, key: string) {
@@ -55,59 +39,33 @@ app.use('/api/*', async (c, next) => {
 })
 
 app.get('/api/health', c => c.json({ ok: true }))
-app.post('/api/auth/session', async c => {
-  await limit(c, 'login:' + (c.req.header('CF-Connecting-IP') ?? 'local'))
-  return c.json(await issueSession(c.env.SESSION_SECRET), 201)
-})
-app.delete('/api/auth/session', async c => forward(c.env, await authenticate(c), '/logout'))
 
 app.post('/api/rooms', async c => {
-  const session = await authenticate(c)
-  await limit(c, 'create:' + session.userId)
-  return forward(c.env, session, '/' + crypto.randomUUID() + '/create', await readBody(c))
+  await limit(c, 'create:' + (c.req.header('CF-Connecting-IP') ?? 'local'))
+  return forward(c, crypto.randomUUID(), '/create')
 })
 app.get('/api/rooms/:id', c => c.env.ROOMS.getByName(roomId(c.req.param('id'))).fetch('https://room/info'))
 app.post('/api/rooms/:id/join', async c => {
-  const session = await authenticate(c)
   const id = roomId(c.req.param('id'))
   await limit(c, `join:${id}:${c.req.header('CF-Connecting-IP') ?? 'local'}`)
-  await limit(c, `join:${id}:${session.userId}`)
-  return forward(c.env, session, '/' + id + '/join', await readBody(c))
+  return forward(c, id, '/join')
 })
-app.post('/api/rooms/:id/leave', async c => forward(c.env, await authenticate(c), '/' + roomId(c.req.param('id')) + '/leave'))
-app.delete('/api/rooms/:id', async c => forward(c.env, await authenticate(c), '/' + roomId(c.req.param('id')) + '/close'))
+app.post('/api/rooms/:id/reconnect', async c => {
+  const id = roomId(c.req.param('id'))
+  await limit(c, `reconnect:${id}:${c.req.header('CF-Connecting-IP') ?? 'local'}`)
+  return forward(c, id, '/reconnect')
+})
+app.post('/api/rooms/:id/leave', c => forward(c, roomId(c.req.param('id')), '/leave'))
+app.patch('/api/rooms/:id', c => forward(c, roomId(c.req.param('id')), '/settings'))
+app.post('/api/rooms/:id/kick', c => forward(c, roomId(c.req.param('id')), '/kick'))
+app.delete('/api/rooms/:id', c => forward(c, roomId(c.req.param('id')), '/close'))
 app.post('/api/rooms/:id/invites', async c => {
   const id = roomId(c.req.param('id'))
-  const authorized = await forward(c.env, await authenticate(c), '/' + id + '/member')
+  const authorized = await forward(c, id, '/member')
   if (!authorized.ok) return authorized
   return c.json({ url: new URL('/room/' + id, c.req.url).href })
 })
-app.get('/ws/rooms/:id', c => {
-  const room = c.env.ROOMS.getByName(roomId(c.req.param('id')))
-  return room.fetch(new Request('https://room/socket', c.req.raw))
-})
-app.post('/api/turn/cloudflare/credentials', async c => {
-  const session = await authenticate(c)
-  const id = roomId((await readBody(c)).roomId)
-  const authorized = await forward(c.env, session, '/' + id + '/member')
-  if (!authorized.ok) return authorized
-  if (import.meta.env.DEV) return fail(503, '本地开发模式使用直连，可按需配置自定义 TURN。')
-  await limit(c, 'turn:' + session.userId)
-  const keyId = c.env.TURN_KEY_ID
-  const token = c.env.TURN_KEY_API_TOKEN
-  if (!keyId || !token) return fail(503, '此服务器尚未配置 Cloudflare TURN，可使用自定义 TURN。')
-  const ttl = Math.min(3600, Math.floor((session.expiresAt - Date.now()) / 1000))
-  if (ttl < 1) return fail(401, '临时会话已过期。')
-  const expiresAt = Date.now() + ttl * 1000
-  const response = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`, {
-    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ttl }), signal: AbortSignal.timeout(10000),
-  })
-  if (!response.ok) return fail(502, 'Cloudflare TURN 凭证服务暂时不可用。')
-  const data = jsonObject(await response.json())
-  if (!Array.isArray(data.iceServers) || !data.iceServers.length) return fail(502, 'Cloudflare TURN 返回了无效的凭证。')
-  return c.json({ iceServers: data.iceServers, expiresAt })
-})
+app.get('/ws/rooms/:id', c => forward(c, roomId(c.req.param('id')), '/socket'))
 app.notFound(() => fail(404, '接口不存在。'))
 app.onError(error => errorResponse(error))
 

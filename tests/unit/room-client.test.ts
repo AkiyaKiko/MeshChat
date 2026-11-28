@@ -19,9 +19,10 @@ const room = {
   id: 'room123', name: '语音测试', ownerId: 'room123:user123', maxParticipants: 20,
   participantCount: 1, hasPassword: true, locked: false,
 }
-const member = { participantId: room.ownerId, username: '鲸鱼', muted: true }
+const member = { userId: 'user123', participantId: room.ownerId, username: '鲸鱼', muted: true }
 const expiresAt = () => Date.now() + 60_000
-const admission = (ticket: string) => ({ room, self: member, resumeToken: 'resume-grant', ticket })
+const memberToken = 'a1'.repeat(32)
+const reconnect = (ticket: string) => ({ room, self: member, expiresAt: expiresAt(), ticket })
 const snapshot = JSON.stringify({ type: 'room.snapshot', selfId: room.ownerId, participants: [member], room })
 
 function storage() {
@@ -68,9 +69,7 @@ describe('room client', () => {
   })
 
   async function enter(firstSnapshot = snapshot) {
-    fetchMock.mockResolvedValueOnce(Response.json({ token: 'signed', userId: 'user123', expiresAt: expiresAt() }))
-    await client.login()
-    fetchMock.mockResolvedValueOnce(Response.json(admission('ticket-one')))
+    fetchMock.mockResolvedValueOnce(Response.json({ ...reconnect('ticket-one'), memberToken }))
     await client.joinRoom({ roomId: room.id, username: member.username, password: 'room-password' })
     FakeSocket.latest.onmessage?.({ data: firstSnapshot })
     expect(client.store.getState().status).toBe('connected')
@@ -79,14 +78,18 @@ describe('room client', () => {
   it('renews one-time websocket tickets after disconnect without retaining the password', async () => {
     await enter()
     const first = FakeSocket.latest
+    expect(fetchMock.mock.calls[0][1]?.headers).toBeInstanceOf(Headers)
+    expect(new Headers(fetchMock.mock.calls[0][1]?.headers).has('Authorization')).toBe(false)
     expect(first.url.href).toBe('wss://mesh.test/ws/rooms/room123')
     expect(first.protocols).toEqual(['meshchat', 'ticket-one'])
     first.onclose?.({ code: 1006 })
     expect(client.store.getState().status).toBe('reconnecting')
-    fetchMock.mockResolvedValueOnce(Response.json(admission('ticket-two')))
+    fetchMock.mockResolvedValueOnce(Response.json(reconnect('ticket-two')))
     await vi.advanceTimersByTimeAsync(1000)
-    const [, init] = fetchMock.mock.calls.at(-1)!
-    expect(JSON.parse(String(init?.body))).toEqual({ username: member.username, resumeToken: 'resume-grant' })
+    const [path, init] = fetchMock.mock.calls.at(-1)!
+    expect(path).toBe('/api/rooms/room123/reconnect')
+    expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer ' + memberToken)
+    expect(init?.body).toBeUndefined()
     expect(FakeSocket.latest.protocols).toEqual(['meshchat', 'ticket-two'])
     FakeSocket.latest.onmessage?.({ data: snapshot })
     expect(client.store.getState().members[0].userId).toBe('user123')
@@ -99,14 +102,14 @@ describe('room client', () => {
     expect(client.store.getState()).toMatchObject({ room: null, mesh: null, members: [], status: 'idle' })
     expect(client.store.getState().error).toContain('移出')
     await vi.advanceTimersByTimeAsync(20_000)
-    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
   it('rebuilds a remote peer when its socket changes under the same participant ID', async () => {
     await enter()
     const mesh = client.store.getState().mesh!
     const setPeers = vi.spyOn(mesh, 'setPeers')
-    const guest = { ...member, participantId: 'room123:user456' }
+    const guest = { ...member, userId: 'user456', participantId: 'room123:user456' }
     const report = (connectionId: string) => FakeSocket.latest.onmessage?.({
       data: JSON.stringify({ type: 'room.snapshot', selfId: room.ownerId, room,
         participants: [member, { ...guest, connectionId }] }),
@@ -120,7 +123,7 @@ describe('room client', () => {
   })
 
   it('plays sounds only for membership changes after the first snapshot', async () => {
-    const guest = { ...member, participantId: 'room123:user456', connectionId: 'first' }
+    const guest = { ...member, userId: 'user456', participantId: 'room123:user456', connectionId: 'first' }
     const state = (participants: typeof member[]) => JSON.stringify({
       type: 'room.snapshot', selfId: room.ownerId, room, participants,
     })
@@ -133,11 +136,13 @@ describe('room client', () => {
     expect(sound.mock.calls).toEqual([['leave'], ['join']])
   })
 
-  it('clears expired sessions and releases the room', async () => {
+  it('keeps the capability in session storage and clears it when it expires', async () => {
     await enter()
+    expect(sessionStorage.getItem('meshchat.member.room123')).toContain(memberToken)
+    expect(localStorage.getItem('meshchat.member.room123')).toBeNull()
     await vi.advanceTimersByTimeAsync(60_100)
-    expect(client.store.getState()).toMatchObject({ room: null, mesh: null, session: null, status: 'idle' })
-    expect(sessionStorage.getItem('meshchat.session.v1')).toBeNull()
+    expect(client.store.getState()).toMatchObject({ room: null, mesh: null, status: 'idle' })
+    expect(sessionStorage.getItem('meshchat.member.room123')).toBeNull()
   })
 
   it('persists preferences while keeping relay credentials in memory', () => {

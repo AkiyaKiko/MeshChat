@@ -24,7 +24,6 @@ export function Admission({ app, roomId, onDone }: { app: MeshChat; roomId?: str
   return <form className="form-stack" onSubmit={async e => {
     e.preventDefault();
     try {
-      if (!app.session) await app.login();
       if (roomId) await app.joinRoom({ roomId, username: username.trim(), password });
       else await app.createRoom({ name: name.trim(), username: username.trim(), maxMembers, password });
       onDone();
@@ -35,9 +34,8 @@ export function Admission({ app, roomId, onDone }: { app: MeshChat; roomId?: str
     <label>{t("房间内昵称")}<div className="input-action"><input value={username} maxLength={24} required pattern=".*\S.*" onChange={e => setUsername(e.target.value)} /><Button type="button" variant="secondary" size="icon" aria-label={t("随机昵称")} onClick={() => setUsername(randomUsername(language))}><Dice5 /></Button></div></label>
     {(!roomId || info?.hasPassword) && <label>{t("房间密码")}{!roomId && <small>{t("可选")}</small>}<input type="password" autoComplete={roomId ? "current-password" : "new-password"} value={password} maxLength={128} required={!!info?.hasPassword} onChange={e => setPassword(e.target.value)} placeholder={roomId ? t("输入房主设置的密码") : t("留空即可凭邀请链接加入")} /></label>}
     {!roomId && <label>{t("人数上限")}<input type="number" min={1} max={20} required value={maxMembers || ""} onChange={e => setMaxMembers(e.target.valueAsNumber || 0)} /></label>}
-    {!app.session && <p className="form-note">{t("继续将创建临时身份，有效期内可用于加入其他房间。")}</p>}
     <Button disabled={app.busy || !!info?.locked || !!full}>{info?.locked ? t("房间已锁定") : full ? t("房间已满") : app.busy ? t("正在连接…") : roomId
-      ? t(app.session ? "加入房间" : "登录并加入房间")
-      : t(app.session ? "创建房间" : "登录并创建房间")}</Button>
+      ? t("加入房间")
+      : t("创建房间")}</Button>
   </form>;
 }
