@@ -72,10 +72,24 @@ export interface ChatMessage {
   username: string;
   content: string;
   createdAt: number;
-  type: 'text' | 'system';
+  type: 'text' | 'image' | 'system';
+  image?: ImageAttachment;
+  imageTransfer?: { state: 'sending' | 'receiving' | 'failed' | 'unavailable'; progress?: number; issue?: ImageTransferIssue };
   /** Known only by the original sender. */
   receivedBy: string[];
 }
+
+export interface ImageAttachment {
+  id: string;
+  fileName: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif';
+  size: number;
+  width: number;
+  height: number;
+  digest: string;
+}
+
+export type ImageTransferIssue = 'closed' | 'timeout' | 'invalid' | 'busy';
 
 export interface PeerStats {
   quality: 'unknown' | 'good' | 'weak';
@@ -86,6 +100,7 @@ export interface PeerStats {
   lossPercent?: number;
   jitterMs?: number;
   bitrateKbps?: number;
+  bitrateLimitKbps?: number;
   outgoingKbps?: number;
   bytesSent?: number;
   bytesReceived?: number;

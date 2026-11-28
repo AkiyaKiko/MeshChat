@@ -1,5 +1,7 @@
 import { RoomAudio } from './audio';
 import { RoomChat } from './chat';
+import { FILE_CHANNEL } from './fileTransfer';
+import type { PreparedImage } from './imageFiles';
 import { assessQuality, connectionRoute, initialStats, isConnected, limitBitrate, sampleStats } from './diagnostics';
 import type { PreviousSample, QualityHistory } from './diagnostics';
 import { customTurnServer } from './turn';
@@ -108,9 +110,9 @@ export class MeshTransport {
         assessQuality(p.quality, stats);
         if (p.quality.quality !== before) logger.info('webrtc', 'Peer connection quality changed', { quality: p.quality.quality });
       }
-      p.stats = { ...stats, quality: p.quality.quality, speaking: p.stats.speaking };
+      p.stats = { ...stats, quality: p.quality.quality, speaking: p.stats.speaking, bitrateLimitKbps: p.stats.bitrateLimitKbps };
       this.publish();
-      await limitBitrate(p.audio?.sender, this.settings, stats);
+      await this.applyBitrate(p);
     } catch { /* An unnegotiated or closing sender can temporarily reject get/setParameters. */ }
     finally { p.polling = false; }
   }
@@ -129,6 +131,8 @@ export class MeshTransport {
   peerVolume(id: string) { return this.audio.peerVolume(id); }
   setPeerVolume(id: string, value: number) { this.audio.setPeerVolume(id, value); }
   sendChat(text: string) { this.chat.send(text, this.username); }
+  sendImage(image: PreparedImage, signal?: AbortSignal) { return this.chat.sendImage(image, this.username, signal); }
+  imageBlob(id: string) { return this.chat.imageBlob(id); }
   startMicrophone(): Promise<void> {
     if (this.audio.ready || this.closed) return Promise.resolve();
     this.capturing ??= this.audio.capture().then(() => this.syncMicrophoneTrack()).finally(() => { this.capturing = undefined; });
@@ -138,7 +142,10 @@ export class MeshTransport {
     if (this.closed) return;
     const track = this.audio.track;
     await Promise.all([...this.peers.values()].map(async p => {
-      if (p.audio && p.audio.sender.track !== track) await p.audio.sender.replaceTrack(track);
+      if (p.audio && p.audio.sender.track !== track) {
+        await p.audio.sender.replaceTrack(track);
+        await this.applyBitrate(p);
+      }
     }));
   }
   async setSettings(settings: MeshSettings) {
@@ -148,6 +155,8 @@ export class MeshTransport {
       old.turnUsername !== settings.turnUsername || old.turnPassword !== settings.turnPassword;
     this.settings = settings;
     this.chat.shareHistory = settings.shareHistory;
+    const bitrateChanged = old.bitrate !== settings.bitrate || old.customKbps !== settings.customKbps;
+    const bitrateUpdate = bitrateChanged ? Promise.all([...this.peers.values()].map(peer => this.applyBitrate(peer))) : undefined;
     if (relayChanged || old.relayPolicy !== settings.relayPolicy) {
       for (const p of [...this.peers.values()]) {
         if (!this.relayAllowed && (p.authorized || p.prompt || p.requestSent || p.requestReceived)) {
@@ -164,7 +173,19 @@ export class MeshTransport {
     }
     await this.audio.configure(settings);
     await this.syncMicrophoneTrack();
+    await bitrateUpdate;
     this.publish();
+  }
+  private async applyBitrate(peer: Peer) {
+    const sender = peer.audio?.sender;
+    try {
+      const cap = await limitBitrate(sender, this.settings, peer.stats);
+      if (cap !== undefined && this.active(peer) && sender === peer.audio?.sender && peer.stats.bitrateLimitKbps !== cap / 1000) {
+        peer.stats = { ...peer.stats, bitrateLimitKbps: cap / 1000 };
+        this.publish();
+      }
+    }
+    catch { /* A sender without negotiated encodings is retried when connected and during stats sampling. */ }
   }
   private report(error: unknown) {
     if (this.closed) return;
@@ -200,7 +221,12 @@ export class MeshTransport {
     pc.ontrack = ({ track }) => {
       if (track.kind === 'audio' && this.active(p)) this.audio.attach(id, track);
     };
-    pc.ondatachannel = ({ channel }) => { if (this.active(p)) this.chat.bind(id, channel); };
+    const bind = (channel: RTCDataChannel) => {
+      if (!this.active(p)) { channel.close(); return; }
+      if (channel.label === FILE_CHANNEL) this.chat.bindFiles(id, channel, () => pc.sctp?.maxMessageSize);
+      else this.chat.bind(id, channel);
+    };
+    pc.ondatachannel = ({ channel }) => bind(channel);
     pc.onnegotiationneeded = async () => {
       try {
         p.makingOffer = true;
@@ -213,7 +239,9 @@ export class MeshTransport {
     if (!p.polite) {
       p.audio = pc.addTransceiver(this.audio.track ?? 'audio', { direction: 'sendrecv' });
       this.preferOpus(p.audio);
-      this.chat.bind(id, pc.createDataChannel('meshchat-chat', { ordered: true }));
+      bind(pc.createDataChannel('meshchat-chat', { ordered: true }));
+      bind(pc.createDataChannel(FILE_CHANNEL, { ordered: true }));
+      void this.applyBitrate(p);
     }
     this.schedule(p, 15000);
   }
@@ -247,6 +275,7 @@ export class MeshTransport {
           if (p.audio) {
             p.audio.direction = 'sendrecv';
             await p.audio.sender.replaceTrack(this.audio.track);
+            void this.applyBitrate(p);
           }
           await pc.setLocalDescription();
           if (this.active(p) && pc.localDescription) this.options.sendSignal(from, { description: pc.localDescription.toJSON() });

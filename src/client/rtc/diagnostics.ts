@@ -104,17 +104,33 @@ export async function sampleStats(pc: RTCPeerConnection, previous: PreviousSampl
   return stats;
 }
 
-export async function limitBitrate(sender: RTCRtpSender | undefined, settings: MeshSettings, stats: PeerStats) {
-  if (!sender?.track) return;
-  const rates = { economy: 16, standard: 24, clear: 32, high: 48, custom: Math.max(16, Math.min(64, settings.customKbps)) };
+export function bitrateLimit(settings: MeshSettings, stats: PeerStats) {
+  const custom = Number.isFinite(settings.customKbps) ? settings.customKbps : 32;
+  const rates = { economy: 16, standard: 24, clear: 32, high: 48, custom: Math.max(16, Math.min(64, custom)) };
   let kbps: number;
   if (settings.bitrate === 'adaptive') {
     kbps = (stats.lossPercent ?? 0) >= 5 || (stats.rttMs ?? 0) > 350 ? 16
       : (stats.lossPercent ?? 0) >= 2 || (stats.rttMs ?? 0) > 180 ? 24 : 32;
-    if (stats.outgoingKbps !== undefined) kbps = Math.max(16, Math.min(kbps, stats.outgoingKbps * 0.65));
+    if (stats.outgoingKbps !== undefined && Number.isFinite(stats.outgoingKbps)) kbps = Math.max(16, Math.min(kbps, stats.outgoingKbps * 0.65));
   } else kbps = rates[settings.bitrate];
-  const params = sender.getParameters();
-  if (!params.encodings?.length || params.encodings[0].maxBitrate === Math.round(kbps * 1000)) return;
-  params.encodings[0].maxBitrate = Math.round(kbps * 1000);
-  await sender.setParameters(params);
+  return Math.round(kbps * 1000);
+}
+
+const senderUpdates = new WeakMap<RTCRtpSender, Promise<number | undefined>>();
+
+export function limitBitrate(sender: RTCRtpSender | undefined, settings: MeshSettings, stats: PeerStats) {
+  if (!sender) return Promise.resolve();
+  const cap = bitrateLimit(settings, stats);
+  const next = (senderUpdates.get(sender) ?? Promise.resolve()).catch(() => {}).then(async () => {
+    if (!sender.track) return;
+    const params = sender.getParameters();
+    if (!params.encodings?.length) return;
+    if (params.encodings.some(encoding => encoding.maxBitrate !== cap)) {
+      for (const encoding of params.encodings) encoding.maxBitrate = cap;
+      await sender.setParameters(params);
+    }
+    return cap;
+  });
+  senderUpdates.set(sender, next);
+  return next.finally(() => { if (senderUpdates.get(sender) === next) senderUpdates.delete(sender); });
 }

@@ -87,6 +87,10 @@ export function Settings({ app, tab, onTab }: { app: MeshChat; tab: SettingsTab;
     return () => { mounted.current = false; navigator.mediaDevices?.removeEventListener("devicechange", refreshDevices); };
   }, [refreshDevices]);
   const edit = <K extends keyof MeshSettings>(key: K, value: MeshSettings[K]) => setDraft(s => ({ ...s, [key]: value }));
+  function changeBitrate(bitrate: MeshSettings["bitrate"], customKbps: number) {
+    setDraft(current => ({ ...current, bitrate, customKbps }));
+    void app.updateSettings({ ...app.settings, bitrate, customKbps }).catch(() => {});
+  }
   async function changeAudioMode(audioProcessingMode: AudioProcessingMode) {
     edit("audioProcessingMode", audioProcessingMode);
     app.clearError();
@@ -123,8 +127,14 @@ export function Settings({ app, tab, onTab }: { app: MeshChat; tab: SettingsTab;
           return <Toggle key={key} label={enhancedNS ? t("原生降噪（由 RNNoise 代替）") : label}
             checked={!enhancedNS && draft[key]} disabled={enhancedNS} change={value => edit(key, value)} />;
         })}</div>
-        <label>{t("语音码率")}<select value={draft.bitrate} onChange={e => edit("bitrate", e.target.value as MeshSettings["bitrate"])}>{Object.entries({adaptive:t("自适应"),economy:t("经济 · 16 Kbps"),standard:t("标准 · 24 Kbps"),clear:t("清晰 · 32 Kbps"),high:t("高质量 · 48 Kbps"),custom:t("自定义")}).map(([k,v]) => <option key={k} value={k}>{v}</option>)}</select></label>
-        {draft.bitrate === "custom" && <label>{t("目标码率（16–64 Kbps）")}<input type="number" min={16} max={64} required value={draft.customKbps || ""} onChange={e => edit("customKbps", e.target.valueAsNumber || 0)} /></label>}
+        <label>{t("语音码率")}<select aria-label={t("语音码率")} value={draft.bitrate} onChange={e => changeBitrate(e.target.value as MeshSettings["bitrate"], draft.customKbps)}>{Object.entries({adaptive:t("自适应"),economy:t("经济 · 16 Kbps"),standard:t("标准 · 24 Kbps"),clear:t("清晰 · 32 Kbps"),high:t("高质量 · 48 Kbps"),custom:t("自定义")}).map(([k,v]) => <option key={k} value={k}>{v}</option>)}</select></label>
+        {draft.bitrate === "custom" && <>
+          <label className="range-row"><span>{t("自定义音频码率上限")}<small>{t("当前上限：{count} Kbps", { count: draft.customKbps })}</small></span>
+            <input type="range" min={16} max={64} step={1} value={draft.customKbps} aria-label={t("自定义音频码率上限")}
+              onChange={e => changeBitrate("custom", e.currentTarget.valueAsNumber)} />
+          </label>
+          <p className="form-note">{t("上限按成员限制 Opus 音频发送。实际码率取决于网络和浏览器编码器，可能更低。")}</p>
+        </>}
       </>}
       {tab === "network" && <>
         <label>{t("直连失败时")}<select value={draft.relayPolicy} onChange={e => edit("relayPolicy",e.target.value as MeshSettings["relayPolicy"])}>{Object.entries(policyName).map(([id,name]) => <option key={id} value={id}>{t(name)}</option>)}</select></label>

@@ -2,6 +2,7 @@ import { useEffect, useEffectEvent } from 'react'
 import type { IncomingMessage } from './roomClient'
 import { logger } from './debug'
 import { dismissToast, pushToast, toasts } from './toasts'
+import { useI18n } from '../i18n'
 
 export function desktopPermission(): NotificationPermission | 'unsupported' {
   return typeof Notification === 'undefined' ? 'unsupported' : Notification.permission
@@ -27,13 +28,14 @@ export interface MessageToast {
   expiresAt: number
 }
 
-export function deliverNotification(event: IncomingMessage, view: { hidden: boolean; viewingRoom: boolean },
+export function deliverNotification(event: IncomingMessage, view: { hidden: boolean; viewingRoom: boolean; imagePreview?: string },
   callbacks: { toast(value: MessageToast): void; open(roomId: string): void }) {
   if (view.viewingRoom && !view.hidden) return
   logger.debug('notifications', 'Incoming message notification evaluated')
   const { message, room, settings } = event
   const chars = Array.from(message.content.replace(/\s+/g, ' '))
-  const preview = chars.length > 140 ? chars.slice(0, 140).join('') + '…' : chars.join('')
+  const preview = message.type === 'image' ? view.imagePreview ?? '发送了一张图片'
+    : chars.length > 140 ? chars.slice(0, 140).join('') + '…' : chars.join('')
   const toast = () => {
     if (settings.inAppNotificationsEnabled) callbacks.toast({
       id: message.id, roomId: room.id, roomName: room.name, username: message.username, preview, expiresAt: Date.now() + 6500,
@@ -61,9 +63,10 @@ export function deliverNotification(event: IncomingMessage, view: { hidden: bool
 
 export function useMessageNotifications(subscribe: (listener: (event: IncomingMessage) => void) => () => void,
   activeRoom: string | undefined, viewingRoom: string | undefined, onOpen: (roomId: string) => void) {
+  const { t } = useI18n()
   const open = useEffectEvent(onOpen)
   const receive = useEffectEvent((event: IncomingMessage) => {
-    deliverNotification(event, { hidden: document.hidden, viewingRoom: viewingRoom === event.room.id }, {
+    deliverNotification(event, { hidden: document.hidden, viewingRoom: viewingRoom === event.room.id, imagePreview: t('发送了一张图片') }, {
       toast: item => {
         if (activeRoom !== item.roomId || viewingRoom === item.roomId) return
         pushToast({ type: 'info', key: 'message:' + item.id, title: item.roomName,

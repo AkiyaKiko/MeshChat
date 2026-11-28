@@ -1,5 +1,5 @@
 import { translate, useI18n } from "./i18n";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from "react";
 import { parseRoomId, useMeshChat } from "./state/useMeshChat";
 import { useMessageNotifications } from "./state/notifications";
 import { currentPath, navigate, settingsTab, usePath, type SettingsTab } from "./state/navigation";
@@ -11,7 +11,6 @@ import { Lobby, Footer } from "./components/Lobby";
 import { Admission } from "./components/Admission";
 import { Dialog } from "./components/Dialog";
 import { Settings } from "./components/Settings";
-import { Room } from "./components/Room";
 import { ThemeToggle } from "./components/ThemeToggle";
 import { LanguagePicker } from "./components/LanguagePicker";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
@@ -21,6 +20,7 @@ import { DebugControls } from "./components/DebugConsole";
 import { Button } from "./components/ui/Button";
 import "./App.css";
 
+const Room = lazy(() => import("./components/Room").then(module => ({ default: module.Room })));
 type AdmissionIntent = { type: "create" } | { type: "join"; id: string };
 type Confirmation = { roomId: string; roomName: string; target?: string; action?: () => Promise<string> };
 
@@ -140,7 +140,7 @@ function App() {
     setSelection(null);
   }
   const leave = () => { if (roomId) void complete({ roomId, roomName: roomName ?? "" }); };
-  return <div className="shell">
+  return <div className={shownRoom ? "shell in-room" : "shell"}>
     <WorkspaceSidebar app={app} view={view} lobby={() => move("/")}
       room={() => { if (roomId) showRoom(roomId); }} settings={() => onSettings("audio")}
       leave={() => { if (roomId) setConfirmation({ roomId, roomName: roomName ?? "" }); }} />
@@ -152,7 +152,9 @@ function App() {
       </div>
       {!online && <p className="offline-note" role="status">{t("当前处于离线状态。加入房间和通话需要网络。")}</p>}
       {tab ? <Settings app={app} tab={tab} onTab={onSettings} /> :
-        shownRoom ? <Room key={shownRoom.id} app={app} onSettings={onSettings} onLeave={leave} /> :
+        shownRoom ? <Suspense fallback={<main className="main room-view"><p role="status">{t("正在加载房间…")}</p></main>}>
+          <Room key={shownRoom.id} app={app} onSettings={onSettings} onLeave={leave} />
+        </Suspense> :
         <Lobby settings={app.settings} recentRoom={roomId && roomName ? { id: roomId, name: roomName, count: app.members.length } : undefined}
           checkRoom={app.checkRoom} onCreate={() => open({ type: "create" })} onJoin={joinRoom} onSettings={onSettings} />}
       <Footer />

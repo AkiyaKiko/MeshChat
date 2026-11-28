@@ -68,7 +68,8 @@ test("three browser sessions share a protected voice room and sync chat history"
   const bobCard = alice.getByRole("button", { name: "成员详情 Bob" });
   await expect(bobCard).toContainText(/IPv[46] 直连|未知/, { timeout: 18_000 });
   await bobCard.click();
-  await expect(alice.getByText("音频码率", { exact: true }).locator("..")).toContainText(/[1-9]\d*\.0 kbps/, { timeout: 15_000 });
+  await expect(alice.getByText("实际发送码率", { exact: true }).locator("..")).toContainText(/[1-9]\d*\.0 kbps/, { timeout: 15_000 });
+  await expect(alice.getByText("最大允许码率", { exact: true }).locator("..")).toContainText(/[1-9]\d*\.\d kbps/);
   await alice.getByRole("button", { name: "关闭弹窗" }).click();
   await expect(bob.getByRole("button", { name: "静音", exact: true })).toBeVisible();
   await bob.getByRole("button", { name: "静音", exact: true }).click();
