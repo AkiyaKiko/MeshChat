@@ -9,6 +9,7 @@ export * from './types';
 const stunServers: RTCIceServer[] = import.meta.env.DEV ? [] : [{ urls: 'stun:stun.cloudflare.com:3478' }];
 const DIRECT: RTCConfiguration = { iceServers: stunServers, iceTransportPolicy: 'all', bundlePolicy: 'max-bundle' };
 const isRelayCandidate = (line: string) => /\btyp relay\b/.test(line);
+const METER_INTERVAL_MS = 100;
 interface Peer {
   id: string;
   pc: RTCPeerConnection;
@@ -50,7 +51,7 @@ export class MeshTransport {
     this.audio = new RoomAudio(this.settings, () => this.publish());
     this.chat = new RoomChat(options.roomId, options.selfId, () => this.publish(), options.onError, options.onMessage);
     this.chat.shareHistory = this.settings.shareHistory;
-    this.levelTimer = window.setInterval(() => this.meter(), 180);
+    this.levelTimer = window.setInterval(() => this.meter(), METER_INTERVAL_MS);
     this.statsTimer = window.setInterval(() => {
       for (const p of this.peers.values()) void this.measure(p, true);
     }, 3000);
@@ -64,19 +65,30 @@ export class MeshTransport {
       peers: Object.fromEntries([...this.peers].map(([id, p]) => [id, { ...p.stats,
         iceState: p.pc.iceConnectionState, connectionState: p.pc.connectionState, chatReady: this.chat.ready(id) }])),
       inputLevel: this.audio.muted ? 0 : this.level, micReady: this.audio.ready, muted: this.audio.muted,
+      selfSpeaking: this.audio.selfSpeaking,
       deafened: this.audio.deafened, relayRequests: [...this.peers.values()].filter(p => p.prompt).map(p => p.id),
     });
   }
   private meter() {
-    const level = Math.round(this.audio.inputLevel * 20) / 20;
-    let changed = this.level !== level;
-    this.level = level;
+    const now = performance.now();
+    const wasSpeaking = this.audio.selfSpeaking;
+    const level = this.audio.sampleInput(now);
+    // Suppress small changes in the display meter. The detector uses the unrounded samples.
+    const levelChanged = Math.abs(this.level - level) >= 0.01 || (level === 0 && this.level !== 0);
+    if (levelChanged) this.level = level;
+    let changed = levelChanged || wasSpeaking !== this.audio.selfSpeaking;
     for (const p of this.peers.values()) {
-      const speaking = this.audio.isSpeaking(p.id);
+      const speaking = this.audio.isSpeaking(p.id, now);
       changed ||= p.stats.speaking !== speaking;
       p.stats.speaking = speaking;
     }
     if (changed) this.publish();
+  }
+  setSpeakingThreshold(value: number) {
+    if (this.settings.speakingThresholdDbfs === value) return;
+    this.settings = { ...this.settings, speakingThresholdDbfs: value };
+    this.audio.setSpeakingThreshold(value);
+    this.meter();
   }
   private async measure(p: Peer, periodic = false) {
     if (p.polling) return;
@@ -117,6 +129,10 @@ export class MeshTransport {
   }
   async setSettings(settings: MeshSettings) {
     const old = this.settings;
+    this.setSpeakingThreshold(settings.speakingThresholdDbfs);
+    const otherChanged = (Object.keys(old) as (keyof MeshSettings)[])
+      .some(key => key !== 'speakingThresholdDbfs' && old[key] !== settings[key]);
+    if (!otherChanged) return;
     const relayChanged = old.turnUrl !== settings.turnUrl ||
       old.turnUsername !== settings.turnUsername || old.turnPassword !== settings.turnPassword;
     this.settings = settings;

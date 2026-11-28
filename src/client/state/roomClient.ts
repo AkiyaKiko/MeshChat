@@ -2,7 +2,7 @@ import { QueryClient } from '@tanstack/react-query'
 import { createStore, type StoreApi } from 'zustand/vanilla'
 import { z } from 'zod'
 import { MeshTransport } from '../rtc'
-import { emptySnapshot, type ChatMessage, type MeshSettings, type MeshSnapshot } from '../rtc/types'
+import { emptySnapshot, isVoiceThreshold, type ChatMessage, type MeshSettings, type MeshSnapshot } from '../rtc/types'
 import { readActiveRoom, readMembership, readSettings, saveActiveRoom, saveMembership, saveSettings } from './preferences'
 import {
   admissionSchema, ApiError, parseRoomId, reconnectSchema, request, roomResponse,
@@ -410,10 +410,22 @@ export class RoomClient {
     catch (cause) { this.report(cause); throw cause }
   }
 
+  setSpeakingThreshold = (value: number) => {
+    const { settings, mesh } = this.store.getState()
+    if (!isVoiceThreshold(value) || settings.speakingThresholdDbfs === value) return
+    const next = { ...settings, speakingThresholdDbfs: value }
+    this.store.setState({ settings: next })
+    saveSettings(next)
+    mesh?.setSpeakingThreshold(value)
+  }
+
   updateSettings = async (settings: MeshSettings) => {
-    this.store.setState({ settings })
-    saveSettings(settings)
-    try { await this.store.getState().mesh?.setSettings(settings) }
+    const current = this.store.getState().settings
+    const next = isVoiceThreshold(settings.speakingThresholdDbfs)
+      ? settings : { ...settings, speakingThresholdDbfs: current.speakingThresholdDbfs }
+    this.store.setState({ settings: next })
+    saveSettings(next)
+    try { await this.store.getState().mesh?.setSettings(next) }
     catch (cause) { this.report(cause); throw cause }
   }
 }

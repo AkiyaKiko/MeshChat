@@ -150,10 +150,11 @@ describe('local connection quality', () => {
 
 it('locally prioritizes speakers in stable order and respects self mute', () => {
   const members = ['A', 'B', 'C', 'D', 'E'].map(id => ({ userId: id, participantId: id, username: id, muted: false }))
-  const media = { ...emptySnapshot, muted: false, inputLevel: 0.3,
+  const media = { ...emptySnapshot, muted: false, selfSpeaking: true, inputLevel: 0.3,
     peers: { C: { ...connected, speaking: true }, E: { ...connected, speaking: true } } }
   expect(speakingFirst(members, 'B', media).map(m => m.userId)).toEqual(['B', 'C', 'E', 'A', 'D'])
   expect(speakingFirst(members, 'B', { ...media, muted: true }).map(m => m.userId)).toEqual(['C', 'E', 'A', 'B', 'D'])
+  expect(speakingFirst(members, 'B', { ...media, selfSpeaking: false }).map(m => m.userId)).toEqual(['C', 'E', 'A', 'B', 'D'])
   expect(members.map(m => m.userId)).toEqual(['A', 'B', 'C', 'D', 'E'])
 })
 

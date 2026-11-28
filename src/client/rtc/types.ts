@@ -4,6 +4,12 @@ export type Signal = {
   relay?: 'request' | 'accept' | 'decline';
 };
 
+export const voiceThreshold = { min: -60, max: -20, step: 1, defaultValue: -38 } as const;
+
+export function isVoiceThreshold(value: number) {
+  return Number.isInteger(value) && value >= voiceThreshold.min && value <= voiceThreshold.max;
+}
+
 export interface MeshSettings {
   inputDevice: string;
   outputDevice: string;
@@ -13,6 +19,7 @@ export interface MeshSettings {
   noiseSuppression: boolean;
   autoGainControl: boolean;
   pushToTalk: boolean;
+  speakingThresholdDbfs: number;
   membershipSounds: boolean;
   messageSoundEnabled: boolean;
   inAppNotificationsEnabled: boolean;
@@ -31,6 +38,7 @@ export const defaultSettings: MeshSettings = {
   inputDevice: '', outputDevice: '', inputVolume: 1, outputVolume: 1,
   echoCancellation: true, noiseSuppression: true, autoGainControl: true,
   pushToTalk: false, membershipSounds: true, bitrate: 'adaptive', customKbps: 32,
+  speakingThresholdDbfs: voiceThreshold.defaultValue,
   messageSoundEnabled: true, inAppNotificationsEnabled: true,
   desktopNotificationsEnabled: false, silentDesktopNotifications: true,
   relayPolicy: 'ask', turnUrl: '',
@@ -75,6 +83,7 @@ export interface MeshSnapshot {
   typingUsers: string[];
   peers: Record<string, PeerStats>;
   inputLevel: number;
+  selfSpeaking: boolean;
   muted: boolean;
   deafened: boolean;
   micReady: boolean;
@@ -84,6 +93,7 @@ export interface MeshSnapshot {
 
 export const emptySnapshot: MeshSnapshot = {
   messages: [], typingUsers: [], peers: {}, inputLevel: 0, muted: true, deafened: false,
+  selfSpeaking: false,
   micReady: false, relayRequests: [], syncing: false,
 };
 

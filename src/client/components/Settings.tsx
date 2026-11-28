@@ -1,8 +1,9 @@
 import { useI18n } from "../i18n";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { AudioLines, Bell, Mic, Network, ShieldCheck } from "lucide-react";
 import type { MeshChat } from "../state/useMeshChat";
-import type { MeshSettings } from "../rtc/types";
+import { voiceThreshold, type MeshSettings } from "../rtc/types";
+import { signalRms } from "../rtc/voiceActivity";
 import { customTurnServer } from "../rtc/turn";
 import { desktopPermission, requestDesktopPermission } from "../state/notifications";
 import type { SettingsTab } from "./Lobby";
@@ -16,6 +17,22 @@ function Toggle({ label, checked, change }: { label: string; checked: boolean; c
 function Volume({ label, value, change }: { label: string; value: number; change(v: number): void }) {
   return <label className="range-row"><span>{label}<small>{Math.round(value * 100)}%</small></span>
     <input type="range" min="0" max="100" value={Math.round(value * 100)} onChange={e => change(Number(e.target.value) / 100)} /></label>;
+}
+
+function SpeakingThreshold({ value, change }: { value: number; change(value: number): void }) {
+  const { t } = useI18n();
+  const helpId = useId();
+  const label = t("语音触发阈值");
+  return <div className="form-stack">
+    <label className="range-row"><span>{label}<small>{value} dBFS</small></span>
+      <input type="range" aria-label={label} aria-describedby={helpId} aria-valuetext={value + " dBFS"}
+        min={voiceThreshold.min} max={voiceThreshold.max} step={voiceThreshold.step}
+        value={value} onChange={e => change(e.target.valueAsNumber)} />
+    </label>
+    <p className="form-note" id={helpId}>{t("降低阈值更容易检测到轻声。提高阈值可减少背景噪声触发。此设置仅影响成员高亮和排序。")}</p>
+    <div><Button type="button" variant="secondary" size="small" disabled={value === voiceThreshold.defaultValue}
+      onClick={() => change(voiceThreshold.defaultValue)}>{t("恢复默认阈值")}</Button></div>
+  </div>;
 }
 
 const permissionLabel = {
@@ -93,7 +110,7 @@ function InputTest({ app, options, onDevices }: { app: MeshChat; options: MeshSe
       onDevices();
       function draw() {
         analyser.getFloatTimeDomainData(samples);
-        const rms = Math.sqrt(samples.reduce((total, sample) => total + sample * sample, 0) / samples.length);
+        const rms = signalRms(samples);
         setLevel(Math.min(1, rms * 4 * options.inputVolume));
         frame = requestAnimationFrame(draw);
       }
@@ -147,6 +164,10 @@ export function Settings({ app, initialTab, onDone }: { app: MeshChat; initialTa
           <label>{t("输出设备")}<select disabled={!canSelectOutput} value={draft.outputDevice} onChange={e => edit("outputDevice", e.target.value)}><option value="">{canSelectOutput ? t("系统默认") : t("由系统控制")}</option>{deviceOptions("audiooutput")}</select></label></div>
         <InputTest app={app} options={draft} onDevices={refreshDevices} />
         <div className="field-pair"><Volume label={t("输入音量")} value={draft.inputVolume} change={v => edit("inputVolume", v)} /><Volume label={t("输出音量")} value={draft.outputVolume} change={v => edit("outputVolume", v)} /></div>
+        <SpeakingThreshold value={draft.speakingThresholdDbfs} change={value => {
+          edit("speakingThresholdDbfs", value);
+          app.setSpeakingThreshold(value);
+        }} />
         <div className="toggle-group">{([
           ["echoCancellation", t("回声消除")], ["noiseSuppression", t("噪声抑制")], ["autoGainControl", t("自动增益")],
           ["pushToTalk", t("按住说话（空格键）")], ["membershipSounds", t("成员进出提示音")],

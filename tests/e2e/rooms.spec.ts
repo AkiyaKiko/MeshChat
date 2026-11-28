@@ -145,6 +145,74 @@ async function joinInBrowser(browser: Browser, link: string, name: string) {
   return page;
 }
 
+test("live speaking threshold changes highlights without rebuilding the audio connection", async ({ page: alice, browser }) => {
+  await alice.addInitScript(() => {
+    const state = { captures: 0, contexts: 0, peers: [] as RTCPeerConnection[], iceRestarts: 0, sockets: 0 };
+    Object.assign(window, { voiceTest: state });
+    // About -42 dBFS at each analyser, with the real audio graph and transport still running.
+    AnalyserNode.prototype.getFloatTimeDomainData = samples => { samples.fill(0.008); };
+    window.AudioContext = class extends AudioContext {
+      constructor(options?: AudioContextOptions) { super(options); state.contexts++; }
+    };
+    window.RTCPeerConnection = class extends RTCPeerConnection {
+      constructor(config?: RTCConfiguration) { super(config); state.peers.push(this); }
+      restartIce() { state.iceRestarts++; super.restartIce(); }
+    };
+    window.WebSocket = class extends WebSocket {
+      constructor(url: URL | string, protocols?: string | string[]) {
+        super(url, protocols);
+        if (new URL(url, location.href).pathname.startsWith("/ws/rooms/")) state.sockets++;
+      }
+    };
+    const capture = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = constraints => { state.captures++; return capture(constraints); };
+  });
+  const link = await createInBrowser(alice, "语音阈值测试");
+  const bob = await joinInBrowser(browser, link, "Bob");
+  try {
+    await expect(alice.getByText("已连接 1 人")).toBeVisible();
+    const transmission = () => alice.evaluate(() => {
+      const { peers, ...state } = (window as unknown as { voiceTest: {
+        peers: RTCPeerConnection[]; captures: number; contexts: number; iceRestarts: number; sockets: number;
+      } }).voiceTest;
+      const track = peers[0]?.getSenders().find(sender => sender.track?.kind === "audio")?.track;
+      return { ...state, peers: peers.length, trackId: track?.id, enabled: track?.enabled };
+    });
+    await expect.poll(async () => (await transmission()).enabled).toBe(true);
+    const baseline = await transmission();
+    expect(baseline).toMatchObject({ captures: 1, contexts: 1, peers: 1, sockets: 1, iceRestarts: 0, enabled: true });
+
+    const ownCard = alice.locator(".member-card").filter({ hasText: "Alice" });
+    const remoteCard = alice.locator(".member-card").filter({ hasText: "Bob" });
+    await expect(ownCard).not.toHaveClass(/\bspeaking\b/);
+    await expect(remoteCard).not.toHaveClass(/\bspeaking\b/);
+
+    await alice.getByRole("button", { name: "音频设置", exact: true }).click();
+    const slider = alice.getByRole("slider", { name: "语音触发阈值", exact: true });
+    await expect(slider).toHaveValue("-38");
+    await expect(slider).toHaveAttribute("min", "-60");
+    await expect(slider).toHaveAttribute("max", "-20");
+    await expect(slider).toHaveAttribute("step", "1");
+    await expect(slider).toHaveAttribute("aria-valuetext", "-38 dBFS");
+    await slider.press("Home");
+    await expect(slider).toHaveValue("-60");
+    await expect(ownCard).toHaveClass(/\bspeaking\b/);
+    await expect(remoteCard).toHaveClass(/\bspeaking\b/);
+    await slider.press("End");
+    await expect(slider).toHaveValue("-20");
+    await expect(ownCard).not.toHaveClass(/\bspeaking\b/);
+    await expect(remoteCard).not.toHaveClass(/\bspeaking\b/);
+    await alice.getByRole("button", { name: "关闭设置", exact: true }).click();
+    await alice.getByRole("button", { name: "音频设置", exact: true }).click();
+    await expect(slider).toHaveValue("-20");
+    await alice.getByRole("button", { name: "恢复默认阈值", exact: true }).click();
+    await expect(slider).toHaveValue("-38");
+    await alice.getByRole("button", { name: "关闭设置", exact: true }).click();
+    expect(await transmission()).toEqual(baseline);
+    expect(await alice.evaluate(() => JSON.parse(localStorage.getItem("meshchat.settings.v1")!).speakingThresholdDbfs)).toBe(-38);
+  } finally { await bob.context().close(); }
+});
+
 test("lobby navigation preserves the live room, consumes updates and releases the composer", async ({ page: alice, browser, request }) => {
   const requests: string[] = [];
   alice.on("request", request => { if (request.method() === "POST") requests.push(new URL(request.url()).pathname); });

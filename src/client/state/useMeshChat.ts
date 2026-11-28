@@ -20,6 +20,7 @@ export function useMeshChat() {
     leaveRoom: client.leaveRoom, closeRoom: client.closeRoom, inviteLink: client.inviteLink,
     rename: client.rename, setLocked: client.setLocked, changePassword: client.changePassword,
     kick: client.kick, setMuted: client.setMuted, updateSettings: client.updateSettings,
+    setSpeakingThreshold: client.setSpeakingThreshold,
   }
 }
 

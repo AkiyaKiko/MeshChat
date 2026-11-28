@@ -5,6 +5,12 @@ export const messages = {
   "主导航": ["Main navigation", "メインナビゲーション"],
   "工作区": ["Workspace", "ワークスペース"],
   "当前房间": ["Current room", "現在のルーム"],
+  "语音触发阈值": ["Speaking threshold", "発話検出しきい値"],
+  "恢复默认阈值": ["Reset threshold", "しきい値を初期値に戻す"],
+  "降低阈值更容易检测到轻声。提高阈值可减少背景噪声触发。此设置仅影响成员高亮和排序。": [
+    "Lower the threshold to detect quieter voices. Raise it to reduce triggers from background noise. This only affects speaking highlights and sorting.",
+    "しきい値を下げると小さな声を検出しやすくなります。上げると周囲の雑音に反応しにくくなります。この設定は発話中の強調表示と並び順にのみ適用されます。",
+  ],
   "返回当前房间": ["Return to current room", "現在のルームに戻る"],
   "{count} 人在线": ["Online: {count}", "オンライン {count} 人"],
   "通知": ["Notifications", "通知"],

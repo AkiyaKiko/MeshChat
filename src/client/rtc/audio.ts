@@ -1,20 +1,20 @@
 import type { MeshSettings } from './types';
+import { rmsToDbfs, signalRms, VoiceActivityDetector } from './voiceActivity';
 
 type SinkContext = AudioContext & { setSinkId?: (id: string) => Promise<void> };
 const membershipTones = { join: [523.25, 783.99], leave: [659.25, 440] };
 interface RemoteAudio {
   source: MediaStreamAudioSourceNode;
   analyser: AnalyserNode;
+  activity: VoiceActivityDetector;
   gain: GainNode;
   element: HTMLAudioElement;
 }
 
-function level(analyser: AnalyserNode | undefined, samples: Uint8Array<ArrayBuffer>) {
+function readRms(analyser: AnalyserNode | undefined, samples: Float32Array<ArrayBuffer>) {
   if (!analyser) return 0;
-  analyser.getByteTimeDomainData(samples);
-  let energy = 0;
-  for (const sample of samples) energy += ((sample - 128) / 128) ** 2;
-  return Math.min(1, Math.round(Math.sqrt(energy / samples.length) * 400) / 100);
+  analyser.getFloatTimeDomainData(samples);
+  return signalRms(samples);
 }
 
 function unit(value: number) {
@@ -32,7 +32,8 @@ export class RoomAudio {
   private destination?: MediaStreamAudioDestinationNode;
   private remotes = new Map<string, RemoteAudio>();
   private volumes = new Map<string, number>();
-  private samples = new Uint8Array(512);
+  private samples = new Float32Array(512);
+  private inputActivity = new VoiceActivityDetector();
   private generation = 0;
   private requestedMute = false;
   private pushActive = false;
@@ -49,8 +50,25 @@ export class RoomAudio {
   get track() { return this.destination?.stream.getAudioTracks()[0] ?? null; }
   get ready() { return this.input?.getAudioTracks()[0]?.readyState === 'live'; }
   get muted() { return !this.ready || this.requestedMute || (this.settings.pushToTalk && !this.pushActive); }
-  get inputLevel() { return this.muted ? 0 : level(this.analyser, this.samples); }
-  isSpeaking(id: string) { return level(this.remotes.get(id)?.analyser, this.samples) >= 0.055; }
+  get selfSpeaking() { return !this.muted && this.inputActivity.speaking; }
+  sampleInput(now: number) {
+    if (this.muted) {
+      this.inputActivity.reset();
+      return 0;
+    }
+    const rms = readRms(this.analyser, this.samples);
+    this.inputActivity.update(rmsToDbfs(rms), this.settings.speakingThresholdDbfs, now);
+    return Math.min(1, rms * 4);
+  }
+  isSpeaking(id: string, now: number) {
+    const remote = this.remotes.get(id);
+    if (!remote) return false;
+    const dbfs = rmsToDbfs(readRms(remote.analyser, this.samples));
+    return remote.activity.update(dbfs, this.settings.speakingThresholdDbfs, now);
+  }
+  setSpeakingThreshold(value: number) {
+    this.settings = { ...this.settings, speakingThresholdDbfs: value };
+  }
 
   private resume = () => {
     if (this.context?.state === 'suspended') void this.context.resume().catch(() => {});
@@ -122,9 +140,11 @@ export class RoomAudio {
   }
 
   private applyMute() {
+    const muted = this.muted;
+    if (muted) this.inputActivity.reset();
     const track = this.track;
-    if (track) track.enabled = !this.muted;
-    for (const t of this.input?.getTracks() ?? []) t.enabled = !this.muted;
+    if (track) track.enabled = !muted;
+    for (const t of this.input?.getTracks() ?? []) t.enabled = !muted;
   }
   setMuted(value: boolean) {
     this.requestedMute = value;
@@ -206,7 +226,7 @@ export class RoomAudio {
     source.connect(analyser);
     analyser.connect(gain);
     gain.connect(this.output!);
-    this.remotes.set(id, { source, analyser, gain, element });
+    this.remotes.set(id, { source, analyser, activity: new VoiceActivityDetector(), gain, element });
     this.resume();
   }
   detach(id: string) {
@@ -220,6 +240,7 @@ export class RoomAudio {
     this.remotes.delete(id);
   }
   private releaseInput() {
+    this.inputActivity.reset();
     this.source?.disconnect();
     this.gain?.disconnect();
     this.analyser?.disconnect();
