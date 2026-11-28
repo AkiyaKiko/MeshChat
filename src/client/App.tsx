@@ -1,157 +1,179 @@
 import { translate, useI18n } from "./i18n";
-import { useEffect, useState, useSyncExternalStore } from "react";
-import { AudioLines, CircleAlert, DoorOpen, LayoutGrid, Mic, MicOff, Settings2, UsersRound, X } from "lucide-react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { parseRoomId, useMeshChat } from "./state/useMeshChat";
 import { useMessageNotifications } from "./state/notifications";
-import { Lobby, Footer, type Recent, type SettingsTab } from "./components/Lobby";
+import { currentPath, navigate, settingsTab, usePath, type SettingsTab } from "./state/navigation";
+import { pushToast } from "./state/toasts";
+import { enableDebug, logger } from "./state/debug";
+import { useOnline } from "./state/pwa";
+import { rememberRecent } from "./state/recentRooms";
+import { Lobby, Footer } from "./components/Lobby";
 import { Admission } from "./components/Admission";
 import { Dialog } from "./components/Dialog";
 import { Settings } from "./components/Settings";
 import { Room } from "./components/Room";
 import { ThemeToggle } from "./components/ThemeToggle";
 import { LanguagePicker } from "./components/LanguagePicker";
-import { roomStatusText } from "./components/connectionLabels";
+import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
+import { ToastHost } from "./components/ToastHost";
+import { PwaControls } from "./components/PwaControls";
+import { DebugControls } from "./components/DebugConsole";
+import { Button } from "./components/ui/Button";
 import "./App.css";
 
-const recentKey = "meshchat.recent";
-type Modal = { type: "create" } | { type: "join"; id: string } | { type: "settings"; tab: SettingsTab };
-
-function watchPath(update: () => void) {
-  window.addEventListener("popstate", update);
-  window.addEventListener("meshchat:navigate", update);
-  return () => {
-    window.removeEventListener("popstate", update);
-    window.removeEventListener("meshchat:navigate", update);
-  };
-}
-
-function currentPath() { return location.pathname; }
-
-function navigate(path: string, replace = false) {
-  if (path === location.pathname) return;
-  if (replace) history.replaceState(null, "", path);
-  else history.pushState(null, "", path);
-  window.dispatchEvent(new Event("meshchat:navigate"));
-}
-
-function readRecent(): Recent[] {
-  try {
-    const value: unknown = JSON.parse(localStorage.getItem(recentKey) ?? "[]");
-    if (!Array.isArray(value)) return [];
-    return value.filter(item => item && typeof item.id === "string" && typeof item.name === "string" && Number.isFinite(item.date)).slice(0, 5);
-  } catch { return []; }
-}
+type AdmissionIntent = { type: "create" } | { type: "join"; id: string };
+type Confirmation = { roomId: string; roomName: string; target?: string; action?: () => Promise<string> };
 
 function App() {
   const { t, language, message } = useI18n();
   const app = useMeshChat();
-  const path = useSyncExternalStore(watchPath, currentPath);
+  const { error: appError, clearError } = app;
+  const online = useOnline();
+  const path = usePath();
   const routeId = parseRoomId(path);
-  const [selection, setSelection] = useState<Modal | null>(null);
-  const [recent, setRecent] = useState(readRecent);
-  const [notice, setNotice] = useState("");
   const roomId = app.room?.id;
   const roomName = app.room?.name;
-  const shownRoom = app.room && routeId === roomId ? app.room : null;
+  const [safePath, setSafePath] = useState("/");
+  if ((!routeId || routeId === roomId) && safePath !== path) setSafePath(path);
+  const viewPath = routeId && routeId !== roomId ? safePath : path;
+  const tab = settingsTab(viewPath);
+  const shownRoom = app.room && parseRoomId(viewPath) === roomId ? app.room : null;
+  const view = tab ? "settings" : shownRoom ? "room" : "lobby";
   const shownRoomName = shownRoom?.name;
-  const modal: Modal | null = selection?.type === "settings" || !roomId
-    ? selection ?? (routeId ? { type: "join", id: routeId } : null)
-    : null;
-  const { toasts, dismiss } = useMessageNotifications(app.subscribeMessages,
-    id => parseRoomId(currentPath()) === id,
-    id => { if (id === roomId) showRoom(id); });
+  const [selection, setSelection] = useState<AdmissionIntent | null>(null);
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const [working, setWorking] = useState(false);
+  const operation = useRef(false);
+  const previous = useRef<{ id: string; name: string } | null>(null);
+  const admission = selection ?? (!app.restoring && routeId && routeId !== roomId && routeId !== app.departedRoomId ? { type: "join" as const, id: routeId } : null);
+
+  function move(path: string) {
+    setSelection(null);
+    setConfirmation(null);
+    navigate(path);
+  }
+  function showRoom(id: string) { move("/room/" + id); }
+  function onSettings(tab: SettingsTab) { move("/settings/" + tab); }
+  function open(choice: AdmissionIntent) { app.clearError(); setSelection(choice); }
+  function joinRoom(value: string) {
+    const id = parseRoomId(value);
+    if (!id) { pushToast({ type: "error", title: t("请输入此站点的邀请链接或有效房间 ID。") }); return; }
+    if (id === roomId) showRoom(id);
+    else open({ type: "join", id });
+  }
+
+  useMessageNotifications(app.subscribeMessages, roomId, shownRoom?.id, id => { if (id === roomId) showRoom(id); });
+
+  const reportError = useEffectEvent((error: string) => {
+    const room = previous.current;
+    pushToast({
+      key: "app-error:" + error,
+      type: error === "增强降噪不可用，详情见音频设置。" ? "warning" : "error", title: message(error),
+      action: room ? { label: t("重新加入 {name}", { name: room.name }), run: () => joinRoom(room.id) } : undefined,
+    });
+    previous.current = null;
+  });
+  useEffect(() => {
+    if (appError) {
+      reportError(appError);
+      clearError();
+    }
+  }, [appError, clearError]);
+  useEffect(() => {
+    enableDebug(app.settings.debugMode);
+    if (!app.settings.debugMode) return;
+    logger.info("app", "Application diagnostics enabled");
+    const error = () => logger.error("app", "Uncaught browser error");
+    const rejection = () => logger.error("app", "Unhandled promise rejection");
+    window.addEventListener("error", error);
+    window.addEventListener("unhandledrejection", rejection);
+    return () => { window.removeEventListener("error", error); window.removeEventListener("unhandledrejection", rejection); };
+  }, [app.settings.debugMode]);
+  useEffect(() => { logger.info("app", "View changed", { view }); }, [view]);
   useEffect(() => {
     if (app.departedRoomId && parseRoomId(currentPath()) === app.departedRoomId) navigate("/", true);
   }, [app.departedRoomId]);
   useEffect(() => {
     if (!roomId || !roomName || app.status !== "connected") return;
-    const next = [{ id: roomId, name: roomName, date: Date.now() }, ...readRecent().filter(r => r.id !== roomId)].slice(0, 5);
-    try { localStorage.setItem(recentKey, JSON.stringify(next)); } catch { /* browser storage unavailable */ }
+    rememberRecent(roomId, roomName);
   }, [roomId, roomName, app.status]);
   useEffect(() => {
-    const onNavigate = () => { setSelection(null); setNotice(""); setRecent(readRecent()); };
+    const onNavigate = () => { setSelection(null); setConfirmation(null); };
     window.addEventListener("popstate", onNavigate);
     return () => window.removeEventListener("popstate", onNavigate);
   }, []);
   useEffect(() => {
-    document.title = shownRoomName ? shownRoomName + " · MeshChat" : "MeshChat · " + translate(language, "语音大厅");
+    document.title = shownRoomName ? shownRoomName + " · MeshChat" : "MeshChat · " + translate(language, tab ? "设置" : "语音大厅");
     const description = document.querySelector<HTMLMetaElement>('meta[name="description"]');
     if (description) description.content = translate(language, "创建或加入一个临时房间，和朋友实时语音、文字聊天。");
-  }, [shownRoomName, language]);
-  function showRoom(id: string) {
-    navigate("/room/" + id);
-    setSelection(null);
-    setNotice("");
+  }, [shownRoomName, tab, language]);
+
+  async function complete(action: Confirmation) {
+    if (operation.current) return;
+    operation.current = true;
+    setWorking(true);
+    try {
+      if (action.roomId && action.roomId === roomId) {
+        if (action.action) previous.current = { id: action.roomId, name: action.roomName };
+        await app.leaveRoom(action.roomId);
+      }
+      if (action.action) {
+        const id = await action.action();
+        previous.current = null;
+        showRoom(id);
+        if (action.roomId) pushToast({ type: "success", title: t("已切换房间。") });
+      } else pushToast({ type: "success", title: t("已退出房间。") });
+    } catch { /* RoomClient publishes the operation failure once. */ }
+    finally { setConfirmation(null); setWorking(false); operation.current = false; }
   }
-  const open = (choice: Modal) => { app.clearError(); setNotice(""); setSelection(choice); };
-  const close = () => {
-    if (modal?.type === "join" && !app.room && routeId) navigate("/", true);
+  function submit(target: string, action: () => Promise<string>) {
+    if (operation.current || confirmation || app.busy || app.restoring) return;
+    const next = { roomId: roomId ?? "", roomName: roomName ?? "", target, action };
+    if (roomId) {
+      logger.info("room", "Room switch requested");
+      setConfirmation(next);
+    } else void complete(next);
+  }
+  function closeAdmission() {
+    if (operation.current) return;
+    if (routeId && routeId !== roomId) navigate(viewPath, true);
     setSelection(null);
-  };
-  const onSettings = (tab: SettingsTab) => open({ type: "settings", tab });
-  const showLobby = () => {
-    navigate("/");
-    setSelection(null);
-    setNotice("");
-    setRecent(readRecent());
-  };
-  const leaveRoom = () => { void app.leaveRoom().catch(() => {}); };
-  const joinRoom = (value: string) => {
-    const id = parseRoomId(value);
-    if (!id) { setNotice(t("请输入此站点的邀请链接或有效房间 ID。")); return; }
-    if (id === roomId) showRoom(id);
-    else if (roomId) setNotice(t("请先离开当前房间。"));
-    else open({ type: "join", id });
-  };
-  const blockedRoom = roomId && routeId && routeId !== roomId;
-  const error = notice || message(app.error ?? "") || (blockedRoom ? t("请先离开当前房间。") : "");
+  }
+  const leave = () => { if (roomId) void complete({ roomId, roomName: roomName ?? "" }); };
   return <div className="shell">
-    <aside className="sidebar">
-      <a href="/" className="brand" onClick={e => { e.preventDefault(); showLobby(); }}>
-        <span className="brand-icon"><AudioLines size={23} /></span><span>MeshChat<small>{t("点对点语音")}</small></span>
-      </a>
-      <nav aria-label={t("主导航")}><p>{t("工作区")}</p>
-        <button aria-current={shownRoom ? undefined : "page"} onClick={showLobby}><LayoutGrid size={18} />{t("语音大厅")}</button>
-        {shownRoom && <button aria-current="page" onClick={() => document.querySelector("main")?.scrollIntoView()}><DoorOpen size={18} />{t("当前房间")}</button>}
-        <button onClick={() => onSettings("audio")}><Settings2 size={18} />{t("偏好设置")}</button>
-      </nav>
-      {app.room && !shownRoom && <section className="active-room-card" aria-label={t("当前房间")}>
-        <strong>{app.room.name}</strong>
-        <div className="active-room-status">
-          <span className="room-status"><i className={app.status === "connected" ? "online" : ""} />{t(roomStatusText[app.status])}</span>
-          <span><UsersRound size={14} />{t("{count} 人在线", { count: app.members.length })}</span>
-          <span>{app.media.muted ? <MicOff size={14} /> : <Mic size={14} />}{t(app.media.muted ? "已静音" : "麦克风已开")}</span>
-        </div>
-        <button className="text-action" onClick={() => showRoom(app.room!.id)}><DoorOpen size={16} />{t("返回当前房间")}</button>
-      </section>}
-    </aside>
+    <WorkspaceSidebar app={app} view={view} lobby={() => move("/")}
+      room={() => { if (roomId) showRoom(roomId); }} settings={() => onSettings("audio")}
+      leave={() => { if (roomId) setConfirmation({ roomId, roomName: roomName ?? "" }); }} />
     <div className="shell-body">
       <div className="topbar">
-        <div className="breadcrumb"><span>MeshChat</span><i /><strong>{t(shownRoom ? "房间" : "语音大厅")}</strong></div>
-        <div className="topbar-actions">
-          <LanguagePicker />
-          <ThemeToggle />
-        </div>
+        <div className="breadcrumb"><span>MeshChat</span><i /><strong>{t(tab ? "设置" : shownRoom ? "房间" : "语音大厅")}</strong></div>
+        <div className="topbar-actions"><PwaControls roomActive={Boolean(roomId || app.restoring || app.busy || working)} />
+          <DebugControls enabled={app.settings.debugMode} /><LanguagePicker /><ThemeToggle /></div>
       </div>
-      {error && !modal && <div className="banner" role="alert"><CircleAlert size={18} /><span>{error}</span><button aria-label={t("关闭通知")} onClick={() => { app.clearError(); setNotice(""); if (blockedRoom) navigate("/", true); }}><X size={18} /></button></div>}
-      {shownRoom ? <Room key={shownRoom.id} app={app} onSettings={onSettings} onLeave={leaveRoom} /> :
-        <Lobby settings={app.settings} recent={recent} onCreate={() => roomId ? setNotice(t("请先离开当前房间。")) : open({ type: "create" })}
-          onJoin={joinRoom} onSettings={onSettings} onClear={() => { try { localStorage.removeItem(recentKey); } catch { /* unavailable */ } setRecent([]); }} />}
+      {!online && <p className="offline-note" role="status">{t("当前处于离线状态。加入房间和通话需要网络。")}</p>}
+      {tab ? <Settings app={app} tab={tab} onTab={onSettings} /> :
+        shownRoom ? <Room key={shownRoom.id} app={app} onSettings={onSettings} onLeave={leave} /> :
+        <Lobby settings={app.settings} recentRoom={roomId && roomName ? { id: roomId, name: roomName, count: app.members.length } : undefined}
+          checkRoom={app.checkRoom} onCreate={() => open({ type: "create" })} onJoin={joinRoom} onSettings={onSettings} />}
       <Footer />
     </div>
-    {modal && <Dialog key={modal.type} title={{ create:t("创建房间"), join:t("加入房间"), settings:t("偏好设置") }[modal.type]} onClose={close} wide={modal.type === "settings"}>
-      {error && <div className="inline-feedback" role="alert">{error}</div>}
-      {(modal.type === "create" || modal.type === "join") && <Admission key={modal.type === "join" ? modal.id : "create"} app={app} roomId={modal.type === "join" ? modal.id : undefined} onDone={showRoom} />}
-      {modal.type === "settings" && <Settings app={app} initialTab={modal.tab} onDone={close} />}
+    {admission && <Dialog key={admission.type} title={t(admission.type === "create" ? "创建房间" : "加入房间")} onClose={closeAdmission}>
+      <Admission key={admission.type === "join" ? admission.id : "create"} app={app} roomId={admission.type === "join" ? admission.id : undefined} submit={submit} />
     </Dialog>}
-    <aside className="message-toasts" aria-live="polite" aria-label={t("消息通知")}>
-      {!shownRoom && toasts.filter(item => item.roomId === roomId).map(item => <div className="message-toast" key={item.id}>
-        <button className="toast-message" onClick={() => { dismiss(item.id); showRoom(item.roomId); }}>
-          <strong>{item.roomName}</strong><span>{item.username} · {item.preview}</span>
-        </button>
-        <button className="toast-dismiss" aria-label={t("关闭通知")} onClick={() => dismiss(item.id)}><X size={16} /></button>
-      </div>)}
-    </aside>
+    {confirmation && <Dialog title={t(confirmation.action ? "切换房间？" : "退出当前房间？")} onClose={() => { if (!operation.current) setConfirmation(null); }}>
+      <div className="form-stack">
+        <p>{t("当前房间：{name}", { name: confirmation.roomName })}</p>
+        {confirmation.target && <p>{t("目标房间：{name}", { name: confirmation.target })}</p>}
+        <p className="form-note">{t("继续将断开当前语音连接。")}</p>
+        <div className="form-actions">
+          <Button variant="secondary" disabled={working} onClick={() => setConfirmation(null)}>{t("取消")}</Button>
+          <Button variant="danger" disabled={working || app.busy} onClick={() => void complete(confirmation)}>
+            {t(confirmation.action ? "断开并继续" : "退出当前房间")}
+          </Button>
+        </div>
+      </div>
+    </Dialog>}
+    <ToastHost />
   </div>;
 }
 

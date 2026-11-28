@@ -5,6 +5,8 @@ export type Signal = {
 };
 
 export type AudioProcessingMode = 'standard' | 'enhanced';
+export type NoiseGateMode = 'off' | 'auto' | 'manual';
+export type GateDiagnostics = { level: number; threshold: number; floor?: number; open: boolean; calibrating: boolean };
 export type AudioProcessingIssue = 'worklet-unsupported' | 'sample-rate' | 'wasm' | 'model' | 'worklet' |
   'initialization' | 'native-ns' | 'capture' | 'runtime' | 'buffer' | 'output';
 export const audioEffects = ['echoCancellation', 'noiseSuppression', 'autoGainControl'] as const;
@@ -21,6 +23,7 @@ export interface AudioDiagnostics {
   rms: number;
   peak: number;
   clipping: boolean;
+  gate?: GateDiagnostics;
 }
 
 export interface MeshSettings {
@@ -33,6 +36,9 @@ export interface MeshSettings {
   autoGainControl: boolean;
   pushToTalk: boolean;
   audioProcessingMode: AudioProcessingMode;
+  noiseGateMode: NoiseGateMode;
+  noiseGateThresholdDbfs: number;
+  debugMode: boolean;
   membershipSounds: boolean;
   messageSoundEnabled: boolean;
   inAppNotificationsEnabled: boolean;
@@ -52,6 +58,7 @@ export const defaultSettings: MeshSettings = {
   echoCancellation: true, noiseSuppression: true, autoGainControl: true,
   pushToTalk: false, membershipSounds: true, bitrate: 'adaptive', customKbps: 32,
   audioProcessingMode: 'standard',
+  noiseGateMode: 'off', noiseGateThresholdDbfs: -48, debugMode: false,
   messageSoundEnabled: true, inAppNotificationsEnabled: true,
   desktopNotificationsEnabled: false, silentDesktopNotifications: true,
   relayPolicy: 'ask', turnUrl: '',

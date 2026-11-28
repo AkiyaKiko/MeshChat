@@ -1,6 +1,7 @@
 import type { QueryClient } from '@tanstack/react-query'
 import { createStore, type StoreApi } from 'zustand/vanilla'
 import { z } from 'zod'
+import { logger } from './debug'
 import { MeshTransport } from '../rtc'
 import { emptySnapshot, type ChatMessage, type MeshSettings, type MeshSnapshot } from '../rtc/types'
 import { readActiveRoom, readMembership, readSettings, saveActiveRoom, saveMembership, saveSettings } from './preferences'
@@ -24,6 +25,7 @@ interface JoinRoomInput {
 
 interface ClientState {
   busy: boolean
+  restoring: boolean
   error: string | null
   departedRoomId: string | null
   room: RoomInfo | null
@@ -85,7 +87,7 @@ export class RoomClient {
   constructor(query: QueryClient) {
     this.query = query
     this.store = createStore<ClientState>(() => ({
-      ...disconnected, busy: false, error: null, departedRoomId: null, settings: readSettings(),
+      ...disconnected, busy: false, restoring: true, error: null, departedRoomId: null, settings: readSettings(),
     }))
   }
 
@@ -94,7 +96,7 @@ export class RoomClient {
     try { sessionStorage.removeItem('meshchat.session.v1') } catch { /* Storage may be unavailable. */ }
     window.addEventListener('pagehide', this.onPageHide)
     window.addEventListener('pageshow', this.onPageShow)
-    void this.restore()
+    this.restoreMembership()
     return () => {
       window.removeEventListener('pagehide', this.onPageHide)
       window.removeEventListener('pageshow', this.onPageShow)
@@ -112,7 +114,15 @@ export class RoomClient {
   private onPageShow = (event: PageTransitionEvent) => {
     if (!event.persisted) return
     this.requests = new AbortController()
-    void this.restore()
+    this.restoreMembership()
+  }
+
+  private restoreMembership() {
+    const signal = this.requests.signal
+    this.store.setState({ restoring: true })
+    void this.restore().finally(() => {
+      if (!signal.aborted) this.store.setState({ restoring: false })
+    })
   }
 
   private async restore() {
@@ -124,6 +134,7 @@ export class RoomClient {
     const signal = this.requests.signal
     const canRestore = () => !signal.aborted && !this.active && !this.store.getState().busy
     try {
+      logger.info('room', 'Attempting to restore room')
       const resumed = reconnectSchema.parse(await request(roomPath(id) + '/reconnect', 'POST', membership.memberToken, undefined, signal))
       if (canRestore()) this.enter({ ...resumed, memberToken: membership.memberToken })
     } catch (cause) {
@@ -170,13 +181,29 @@ export class RoomClient {
     }
   }
 
+  checkRoom = (value: string): Promise<RoomInfo> => {
+    const id = validId(value)
+    return this.query.fetchQuery({
+      queryKey: ['room', id], staleTime: 0, gcTime: 60_000, retry: false,
+      queryFn: async ({ signal }) => {
+        const controller = new AbortController()
+        const abort = () => controller.abort()
+        const timer = setTimeout(abort, 8000)
+        signal.addEventListener('abort', abort, { once: true })
+        if (signal.aborted) abort()
+        try {
+          return roomResponse.parse(await request(roomPath(id), 'GET', undefined, undefined, controller.signal)).room
+        } finally {
+          clearTimeout(timer)
+          signal.removeEventListener('abort', abort)
+        }
+      },
+    })
+  }
+
   lookupRoom = async (value: string): Promise<RoomInfo> => {
     try {
-      const id = validId(value)
-      return await this.query.fetchQuery({
-        queryKey: ['room', id], staleTime: 0, gcTime: 60_000, retry: false,
-        queryFn: async ({ signal }) => roomResponse.parse(await request(roomPath(id), 'GET', undefined, undefined, signal)).room,
-      })
+      return await this.checkRoom(value)
     } catch (cause) {
       this.report(cause)
       throw cause
@@ -185,6 +212,7 @@ export class RoomClient {
 
   createRoom = (input: CreateRoomInput) => this.perform(async () => {
     if (this.active) throw new Error('请先离开当前房间。')
+    logger.info('room', 'Creating room')
     const { maxMembers, ...values } = input
     const admission = await request('/api/rooms', 'POST', undefined, { ...values, maxParticipants: maxMembers }, this.requests.signal)
     return this.enter(admissionSchema.parse(admission))
@@ -192,6 +220,7 @@ export class RoomClient {
 
   joinRoom = (input: JoinRoomInput) => this.perform(async () => {
     if (this.active) throw new Error('请先离开当前房间。')
+    logger.info('room', 'Joining room')
     const { roomId, ...values } = input
     const admission = await request(roomPath(validId(roomId)) + '/join', 'POST', undefined, values, this.requests.signal)
     return this.enter(admissionSchema.parse(admission))
@@ -250,6 +279,7 @@ export class RoomClient {
     const url = new URL('/ws/rooms/' + encodeURIComponent(current.id), location.origin)
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
     const socket = new WebSocket(url, ['meshchat', ticket])
+    logger.info('room', 'Opening room WebSocket')
     current.socket = socket
     const live = () => this.active === current && current.socket === socket
     current.timer = window.setTimeout(() => { if (live()) socket.close() }, 10_000)
@@ -258,7 +288,9 @@ export class RoomClient {
       try {
         const message = socketMessage.parse(JSON.parse(event.data))
         const { mesh, members, status } = this.store.getState()
-        if (message.type === 'error') {
+        if (message.type === 'room.closed') {
+          this.ended('房主已关闭房间。')
+        } else if (message.type === 'error') {
           this.store.setState({ error: message.message })
         } else if (message.type === 'signal') {
           const { from, description, candidate, relay } = message
@@ -274,6 +306,7 @@ export class RoomClient {
           this.store.setState({
             room: message.room, members: message.participants, selfId: message.selfId, status: 'connected',
           })
+          if (status !== 'connected') logger.info('room', 'Signaling connected', { members: message.participants.length })
           const peers = message.participants.filter(member => member.participantId !== message.selfId)
           const priorConnections = new Map(members.map(member => [member.participantId, member.connectionId]))
           const replaced = peers.filter(member => priorConnections.get(member.participantId) &&
@@ -292,6 +325,7 @@ export class RoomClient {
     }
     socket.onclose = ({ code }) => {
       if (!live()) return
+      logger.info('room', 'Room WebSocket disconnected', { code })
       clearTimeout(current.timer)
       current.socket = undefined
       const reasons: Record<number, string> = {
@@ -310,6 +344,7 @@ export class RoomClient {
     if (this.active !== current) return
     if (current.attempt >= 10) { this.ended('连接已中断，请重新加入房间。'); return }
     const delay = Math.min(500 * 2 ** current.attempt++, 5_000) + Math.random() * 250
+    logger.debug('room', 'Signaling reconnect scheduled', { attempt: current.attempt })
     current.timer = window.setTimeout(async () => {
       if (this.active !== current) return
       try {
@@ -349,20 +384,21 @@ export class RoomClient {
   }
 
   private ended(error: string) {
+    logger.info('room', 'Room ended')
     if (this.active) saveMembership(this.active.id, null)
     saveActiveRoom(null)
     this.disconnect(false, true)
     this.store.setState({ error })
   }
 
-  leaveRoom = () => this.perform(async () => {
+  leaveRoom = (expectedId?: string) => this.perform(async () => {
     const current = this.active
+    if (!current || (expectedId && current.id !== expectedId)) return
+    logger.info('room', 'Leaving room')
     this.disconnect(Boolean(current), true)
-    if (current) {
-      saveMembership(current.id, null)
-      saveActiveRoom(null)
-      await this.api(current, '/leave', 'POST')
-    }
+    saveMembership(current.id, null)
+    saveActiveRoom(null)
+    await this.api(current, '/leave', 'POST')
   })
 
   private command(command: object) {
@@ -388,6 +424,7 @@ export class RoomClient {
   closeRoom = () => this.perform(async () => {
     if (!this.active) return
     const current = this.active
+    logger.info('room', 'Closing room as host')
     await this.api(current, '', 'DELETE')
     saveMembership(current.id, null)
     if (current === this.active) {

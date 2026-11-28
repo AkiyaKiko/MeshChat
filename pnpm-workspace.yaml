@@ -2,3 +2,7 @@
 allowBuilds:
   esbuild: true
   workerd: true
+
+overrides:
+  # Workbox uses globSync at build time. Keep that dependency on the patched line.
+  workbox-build@7.4.1>glob: 14.0.2

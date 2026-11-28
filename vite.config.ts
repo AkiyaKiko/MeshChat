@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 import { defineConfig, normalizePath, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { cloudflare } from "@cloudflare/vite-plugin";
+import { VitePWA } from "vite-plugin-pwa";
 
 function exposeRnnoiseProcessor(): Plugin {
 	const entry = normalizePath(fileURLToPath(import.meta.resolve("@audio/neural-denoise/worklet")));
@@ -19,7 +20,24 @@ function exposeRnnoiseProcessor(): Plugin {
 }
 
 export default defineConfig({
-	plugins: [exposeRnnoiseProcessor(), react(), cloudflare()],
+	plugins: [exposeRnnoiseProcessor(), react(), cloudflare(), VitePWA({
+		outDir: "dist/client",
+		manifest: false,
+		injectRegister: null,
+		registerType: "prompt",
+		workbox: {
+			clientsClaim: true,
+			cleanupOutdatedCaches: true,
+			globPatterns: ["**/*.{html,js,css,png,svg,webmanifest,woff2}"],
+			navigateFallback: "/index.html",
+			navigateFallbackDenylist: [/^\/(?:api|ws)(?:\/|$)/],
+			runtimeCaching: [{
+				urlPattern: ({ url, sameOrigin }) => sameOrigin && /^\/assets\/rnnoise-[\w-]+\.bin$/.test(url.pathname),
+				handler: "CacheFirst",
+				options: { cacheName: "meshchat-rnnoise", expiration: { maxEntries: 2, maxAgeSeconds: 30 * 24 * 60 * 60 } },
+			}],
+		},
+	})],
 	optimizeDeps: { exclude: ["@audio/neural-denoise/worklet"] },
 	worker: { format: "es", plugins: () => [exposeRnnoiseProcessor()] },
 	server: {

@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type { Language } from '../i18n'
+import { logger } from './debug'
 
 export const membershipSchema = z.object({
   memberToken: z.string().regex(/^[a-f0-9]{64}$/),
@@ -51,6 +52,7 @@ export const socketMessage = z.discriminatedUnion('type', [
     relay: z.enum(['request', 'accept', 'decline']).optional(),
   }),
   z.object({ type: z.literal('error'), message: z.string() }),
+  z.object({ type: z.literal('room.closed') }),
 ])
 
 export class ApiError extends Error {
@@ -65,10 +67,19 @@ export async function request(path: string, method = 'GET', token?: string, body
   const headers = new Headers({ Accept: 'application/json' })
   if (token) headers.set('Authorization', `Bearer ${token}`)
   if (body !== undefined) headers.set('Content-Type', 'application/json')
-  const response = await fetch(path, {
-    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
-    cache: 'no-store', credentials: 'same-origin', redirect: 'error', signal,
-  })
+  const endpoint = path.replace(/^\/api\/rooms\/[^/]+/, '/api/rooms/:id')
+  const start = performance.now()
+  let response: Response
+  try {
+    response = await fetch(path, {
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+      cache: 'no-store', credentials: 'same-origin', redirect: 'error', signal,
+    })
+  } catch (error) {
+    if (!signal?.aborted) logger.warn('api', 'Request could not reach server', { method, endpoint, duration: Math.round(performance.now() - start) })
+    throw error
+  }
+  logger[response.ok ? 'debug' : 'warn']('api', 'Request completed', { method, endpoint, status: response.status, duration: Math.round(performance.now() - start) })
   const data = response.status === 204 ? null : await response.json().catch(() => null)
   if (!response.ok) {
     throw new ApiError(typeof data?.error === 'string' ? data.error : `请求失败（${response.status}）`, response.status)

@@ -1,15 +1,16 @@
 import { useI18n } from "../i18n";
 import { useEffect, useRef, useState } from "react";
-import { AudioLines, Bell, Mic, Network, ShieldCheck } from "lucide-react";
+import { AudioLines, Bell, Bug, Network, ShieldCheck } from "lucide-react";
 import type { MeshChat } from "../state/useMeshChat";
 import type { AudioProcessingMode, MeshSettings } from "../rtc/types";
-import { signalRms } from "../rtc/voiceActivity";
 import { customTurnServer } from "../rtc/turn";
 import { desktopPermission, requestDesktopPermission } from "../state/notifications";
-import type { SettingsTab } from "./Lobby";
+import type { SettingsTab } from "../state/navigation";
+import { pushToast } from "../state/toasts";
 import { policyName } from "./connectionLabels";
 import { Button } from "./ui/Button";
-import { AudioProcessing } from "./AudioProcessing";
+import { AudioProcessing } from './AudioProcessing';
+import { MicrophoneTest } from './MicrophoneTest';
 
 function Toggle({ label, checked, change, disabled }: { label: string; checked: boolean; change(v: boolean): void; disabled?: boolean }) {
   return <label className="toggle-line"><span>{label}</span><input type="checkbox" role="switch" disabled={disabled} checked={checked} onChange={e => change(e.target.checked)} /></label>;
@@ -69,57 +70,8 @@ function NotificationSettings({ settings, onEdit }: { settings: MeshSettings; on
   </>;
 }
 
-function InputTest({ app, options, onDevices }: { app: MeshChat; options: MeshSettings; onDevices(): void }) {
+export function Settings({ app, tab, onTab }: { app: MeshChat; tab: SettingsTab; onTab(tab: SettingsTab): void }) {
   const { t, message } = useI18n();
-  const [testing, setTesting] = useState(false);
-  const [level, setLevel] = useState(0);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    if (!testing || app.mesh) return;
-    let active = true, frame = 0;
-    let stream: MediaStream | undefined, context: AudioContext | undefined;
-    async function start() {
-      if (!navigator.mediaDevices?.getUserMedia) throw new Error("请使用 HTTPS 或 localhost 打开页面并允许麦克风访问。");
-      const source = await navigator.mediaDevices.getUserMedia({ audio: {
-        deviceId: options.inputDevice ? { exact: options.inputDevice } : undefined,
-        echoCancellation: options.echoCancellation, noiseSuppression: options.noiseSuppression,
-        autoGainControl: options.autoGainControl,
-      } });
-      if (!active) { source.getTracks().forEach(t => t.stop()); return; }
-      stream = source; context = new AudioContext();
-      const analyser = context.createAnalyser();
-      context.createMediaStreamSource(stream).connect(analyser);
-      const samples = new Float32Array(analyser.fftSize);
-      await context.resume();
-      if (!active) return;
-      onDevices();
-      function draw() {
-        analyser.getFloatTimeDomainData(samples);
-        const rms = signalRms(samples);
-        setLevel(Math.min(1, rms * 4 * options.inputVolume));
-        frame = requestAnimationFrame(draw);
-      }
-      draw();
-    }
-    void start().catch(() => { if (active) { setError("无法读取麦克风，请检查浏览器权限及输入设备。"); setTesting(false); } });
-    return () => {
-      active = false; cancelAnimationFrame(frame);
-      stream?.getTracks().forEach(t => t.stop());
-      if (context) void context.close().catch(() => {});
-    };
-  }, [testing, app.mesh, options.inputDevice, options.echoCancellation, options.noiseSuppression, options.autoGainControl, options.inputVolume, onDevices]);
-  return <div><div className="mic-test"><Button type="button" size="small" variant="secondary" onClick={async () => {
-    setError("");
-    if (!testing && app.mesh && !app.media.micReady) {
-      try { await app.mesh.startMicrophone(); } catch { setError("麦克风不可用，请检查输入设备。"); return; }
-    }
-    setTesting(!testing);
-  }}><Mic size={15} />{testing ? t("结束测试") : t("测试麦克风")}</Button><meter aria-label={t("输入音量指示器")} min={0} max={1} value={testing ? app.mesh ? app.media.inputLevel : level : 0} /></div>{error && <p role="alert" className="form-note">{message(error)}</p>}</div>;
-}
-
-export function Settings({ app, initialTab, onDone }: { app: MeshChat; initialTab: SettingsTab; onDone(): void }) {
-  const { t, message } = useI18n();
-  const [tab, setTab] = useState(initialTab);
   const [draft, setDraft] = useState(app.settings);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [feedback, setFeedback] = useState("");
@@ -149,13 +101,17 @@ export function Settings({ app, initialTab, onDone }: { app: MeshChat; initialTa
   }
   const canSelectOutput = typeof HTMLMediaElement !== "undefined" && ("setSinkId" in HTMLMediaElement.prototype || (typeof AudioContext !== "undefined" && "setSinkId" in AudioContext.prototype));
   const deviceOptions = (kind: MediaDeviceKind) => devices.filter(d => d.kind === kind && d.deviceId && d.deviceId !== "default").map((d, i) => <option value={d.deviceId} key={d.deviceId}>{d.label || t("设备 {count}", { count: i + 1 })}</option>);
-  return <>
-    <div className="settings-tabs">{([["audio",t("音频"),AudioLines],["network",t("网络"),Network],["notifications",t("通知"),Bell],["privacy",t("隐私"),ShieldCheck]] as const).map(([id,label,Icon]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => { setTab(id); setFeedback(""); }}><Icon size={16} />{label}</button>)}</div>
-    <form className="form-stack" onSubmit={async e => { e.preventDefault(); if (!validateTurn()) { setTab("network"); return; } setWorking(true); try { await app.updateSettings(draft); onDone(); } catch { setFeedback("设置未能全部应用，请检查所选设备或 TURN 配置。"); } finally { if (mounted.current) setWorking(false); } }}>
+  return <main className="main settings-page">
+    <header className="page-heading"><h1>{t("设置")}</h1></header>
+    <nav className="settings-tabs" aria-label={t("设置分类")}>{([["audio",t("音频"),AudioLines],["network",t("网络"),Network],["notifications",t("通知"),Bell],["privacy",t("隐私"),ShieldCheck],["debug",t("调试"),Bug]] as const).map(([id,label,Icon]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => { onTab(id); setFeedback(""); }}><Icon size={16} /><span>{label}</span></button>)}</nav>
+    <form className="form-stack settings-panel" onSubmit={async e => { e.preventDefault(); if (!validateTurn()) { onTab("network"); return; } setWorking(true); try { await app.updateSettings(draft); pushToast({ type: "success", title: t("设置已保存。") }); } catch { /* RoomClient reports the error globally. */ } finally { if (mounted.current) setWorking(false); } }}>
       {tab === "audio" && <>
         <div className="field-pair"><label>{t("麦克风")}<select value={draft.inputDevice} onChange={e => edit("inputDevice", e.target.value)}><option value="">{t("系统默认")}</option>{deviceOptions("audioinput")}</select></label>
           <label>{t("输出设备")}<select disabled={!canSelectOutput} value={draft.outputDevice} onChange={e => edit("outputDevice", e.target.value)}><option value="">{canSelectOutput ? t("系统默认") : t("由系统控制")}</option>{deviceOptions("audiooutput")}</select></label></div>
-        <InputTest app={app} options={draft} onDevices={refreshDevices} />
+        <MicrophoneTest app={app} options={draft} onDevices={refreshDevices} changeGate={(noiseGateMode, noiseGateThresholdDbfs) => {
+          setDraft(current => ({ ...current, noiseGateMode, noiseGateThresholdDbfs }));
+          void app.updateSettings({ ...app.settings, noiseGateMode, noiseGateThresholdDbfs }).catch(() => {});
+        }} />
         <div className="field-pair"><Volume label={t("输入音量")} value={draft.inputVolume} change={v => edit("inputVolume", v)} /><Volume label={t("输出音量")} value={draft.outputVolume} change={v => edit("outputVolume", v)} /></div>
         <AudioProcessing mode={draft.audioProcessingMode} audio={app.mesh ? app.media.audio : undefined}
           busy={working} change={value => void changeAudioMode(value)} />
@@ -184,8 +140,12 @@ export function Settings({ app, initialTab, onDone }: { app: MeshChat; initialTa
       </>}
       {tab === "notifications" && <NotificationSettings settings={draft} onEdit={edit} />}
       {tab === "privacy" && <><Toggle label={t("向新成员共享最近聊天记录")} checked={draft.shareHistory} change={v => edit("shareHistory",v)} /><p className="form-note">{t("新成员会向在线成员请求最近 100 条消息。消息只保存在当前页面内存中，离开后清除。")}</p></>}
+      {tab === "debug" && <><Toggle label={t("启用调试日志")} checked={draft.debugMode} change={debugMode => {
+        edit("debugMode", debugMode);
+        void app.updateSettings({ ...app.settings, debugMode }).catch(() => {});
+      }} /><p className="form-note">{t("调试日志仅存于当前页面内存，最多保留 2000 条。")}</p></>}
       {feedback && <p className="inline-feedback" role="status">{message(feedback)}</p>}
-      <div className="form-actions"><Button variant="secondary" type="button" onClick={onDone}>{t("关闭设置")}</Button><Button disabled={working}>{t("保存设置")}</Button></div>
+      <div className="form-actions"><Button disabled={working}>{t("保存设置")}</Button></div>
     </form>
-  </>;
+  </main>;
 }

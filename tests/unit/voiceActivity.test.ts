@@ -71,7 +71,7 @@ class TestStream {
 class TestNode {
   outputs = new Set<TestNode>();
   connect(target: TestNode) { this.outputs.add(target); return target; }
-  disconnect() { this.outputs.clear(); }
+  disconnect(target?: TestNode) { if (target) this.outputs.delete(target); else this.outputs.clear(); }
   gain = { value: 1 };
 }
 
@@ -196,6 +196,28 @@ describe('room voice activity', () => {
       expect(track?.enabled).toBe(true);
       expect(contexts).toHaveBeenCalledOnce();
       expect(gains.filter(gain => gain.outputs.has(destination))).toHaveLength(1);
+    } finally { room.close(); }
+  });
+
+  it('monitors from the input gain into local playback while the outbound track stays muted', async () => {
+    const { gains, destination, capture, contexts } = setup();
+    const room = new RoomAudio(defaultSettings, () => {});
+    try {
+      await room.capture();
+      room.setMuted(true);
+      const track = room.track;
+      const input = gains.find(gain => gain.outputs.has(destination))!;
+      expect(room.setMonitor(true)).toBe(true);
+      expect(capture).toHaveBeenCalledOnce();
+      expect(contexts).toHaveBeenCalledOnce();
+      expect(track?.enabled).toBe(false);
+      expect(room.track).toBe(track);
+      const monitor = [...input.outputs].find(node => node !== destination)!;
+      expect(monitor).toBeDefined();
+      expect(monitor.outputs.has(destination)).toBe(false);
+      expect(room.setMonitor(false)).toBe(true);
+      expect([...input.outputs]).toEqual([destination]);
+      expect(track?.enabled).toBe(false);
     } finally { room.close(); }
   });
 

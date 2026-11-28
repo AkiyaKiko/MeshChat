@@ -1,11 +1,12 @@
 import type { AudioProcessingIssue } from './types';
+import { logger, type DebugDetails } from '../state/debug';
 
 export const RNNOISE_SAMPLE_RATE = 48000;
 const ATTENUATION_LIMIT_DB = 16;
 const LOAD_TIMEOUT = 15_000;
 
 export class DenoiseError extends Error {
-  constructor(readonly reason: AudioProcessingIssue) { super(reason); }
+  constructor(readonly reason: AudioProcessingIssue, readonly details?: DebugDetails) { super(reason); }
 }
 
 let weights: Promise<ArrayBuffer> | undefined;
@@ -15,11 +16,14 @@ function loadWeights() {
   weights ??= (async () => {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), LOAD_TIMEOUT);
+    const start = performance.now();
     try {
       const { default: modelUrl } = await import('@audio/neural-denoise/rnnoise.bin?url');
       const response = await fetch(modelUrl, { mode: 'same-origin', signal: controller.signal });
       if (!response.ok) throw new Error();
-      return await response.arrayBuffer();
+      const model = await response.arrayBuffer();
+      logger.info('audio', 'RNNoise model loaded', { duration: Math.round(performance.now() - start) });
+      return model;
     } catch {
       weights = undefined;
       throw new DenoiseError('model');
@@ -58,13 +62,14 @@ function loadModule(context: AudioContext) {
 export class DenoiseNode {
   private reason?: AudioProcessingIssue;
   private disposed = false;
+  private stopWatching?: () => void;
 
   private constructor(readonly node: AudioWorkletNode) {}
 
   get failureReason() { return this.reason; }
   get healthy() { return !this.reason && !this.disposed; }
 
-  static async create(context: AudioContext, signal: AbortSignal, onFault: (reason: AudioProcessingIssue) => void) {
+  static async create(context: AudioContext, signal: AbortSignal, onFault: (reason: AudioProcessingIssue, details?: DebugDetails) => void) {
     if (!context.audioWorklet || typeof AudioWorkletNode === 'undefined') throw new DenoiseError('worklet-unsupported');
     if (context.sampleRate !== RNNOISE_SAMPLE_RATE) throw new DenoiseError('sample-rate');
     if (typeof WebAssembly === 'undefined') throw new DenoiseError('wasm');
@@ -82,24 +87,30 @@ export class DenoiseNode {
           window.clearTimeout(timer);
           signal.removeEventListener('abort', abort);
         };
-        const fault = (reason: AudioProcessingIssue) => {
+        const fault = (reason: AudioProcessingIssue, details?: DebugDetails) => {
           if (!processor.healthy) return;
           processor.reason = reason;
           cleanup();
-          if (ready) onFault(reason);
-          else reject(new DenoiseError(reason));
+          if (ready) onFault(reason, details);
+          else reject(new DenoiseError(reason, details));
         };
         const abort = () => { cleanup(); reject(signal.reason); };
         const timer = window.setTimeout(() => fault('initialization'), LOAD_TIMEOUT);
+        const checkContext = () => { if (context.state === 'closed') fault('runtime'); };
+        context.addEventListener?.('statechange', checkContext);
+        processor.stopWatching = () => context.removeEventListener?.('statechange', checkContext);
         signal.addEventListener('abort', abort, { once: true });
         node.onprocessorerror = () => fault(ready ? 'runtime' : 'initialization');
         node.port.onmessage = event => {
           if (event.data === 'ready' && !ready && processor.healthy) {
             ready = true;
             cleanup();
+            logger.info('audio', 'RNNoise worklet ready', { sampleRate: context.sampleRate });
             resolve();
-          } else if (event.data === 'buffer' || event.data === 'output' || event.data === 'wasm') {
-            fault(event.data);
+          } else if (event.data?.type === 'recovered') {
+            logger.debug('audio', 'RNNoise buffer resynchronized', { ...event.data.details, reason: event.data.reason });
+          } else if (event.data?.type === 'fault' && ['buffer', 'output', 'wasm'].includes(event.data.reason)) {
+            fault(event.data.reason, event.data.details);
           }
         };
       });
@@ -113,6 +124,7 @@ export class DenoiseNode {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.stopWatching?.();
     this.node.onprocessorerror = null;
     this.node.port.onmessage = null;
     this.node.port.postMessage('dispose');

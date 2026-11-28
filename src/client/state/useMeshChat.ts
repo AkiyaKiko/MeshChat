@@ -15,7 +15,7 @@ export function useMeshChat() {
     ...state,
     subscribeMessages: client.subscribeMessages,
     clearError: client.clearError,
-    lookupRoom: client.lookupRoom, createRoom: client.createRoom, joinRoom: client.joinRoom,
+    lookupRoom: client.lookupRoom, checkRoom: client.checkRoom, createRoom: client.createRoom, joinRoom: client.joinRoom,
     leaveRoom: client.leaveRoom, closeRoom: client.closeRoom, inviteLink: client.inviteLink,
     rename: client.rename, setLocked: client.setLocked, changePassword: client.changePassword,
     kick: client.kick, setMuted: client.setMuted, updateSettings: client.updateSettings,

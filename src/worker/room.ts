@@ -143,7 +143,11 @@ export class RoomDurableObject extends DurableObject<Env> {
   }
 
   private async destroy() {
-    for (const ws of this.ctx.getWebSockets()) if (ws.readyState === WebSocket.OPEN) ws.close(4004, 'Room closed')
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws.readyState !== WebSocket.OPEN) continue
+      try { ws.send(JSON.stringify({ type: 'room.closed' })) } catch { /* A peer can disconnect during room closure. */ }
+      try { ws.close(4004, 'Room closed') } catch { /* Continue clearing the room if a peer has disconnected. */ }
+    }
     this.state = undefined
     await this.ctx.storage.deleteAlarm()
     await this.ctx.storage.deleteAll()

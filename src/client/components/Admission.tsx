@@ -4,7 +4,9 @@ import { Dice5, KeyRound, UsersRound } from "lucide-react";
 import { randomUsername, type MeshChat, type RoomInfo } from "../state/useMeshChat";
 import { Button } from "./ui/Button";
 
-export function Admission({ app, roomId, onDone }: { app: MeshChat; roomId?: string; onDone(roomId: string): void }) {
+export function Admission({ app, roomId, submit }: {
+  app: MeshChat; roomId?: string; submit(target: string, action: () => Promise<string>): void;
+}) {
   const { t, language } = useI18n();
   const [name, setName] = useState("");
   const [username, setUsername] = useState(() => randomUsername(language));
@@ -21,14 +23,11 @@ export function Admission({ app, roomId, onDone }: { app: MeshChat; roomId?: str
   }, [roomId, lookup, attempt]);
   if (roomId && !info) return <div className="form-stack"><p className="muted-text">{failed ? t("暂时无法打开此房间，请检查邀请链接。") : t("正在查询房间…")}</p>{failed && <Button variant="secondary" onClick={() => { setFailed(false); app.clearError(); setAttempt(attempt + 1); }}>{t("重新查询")}</Button>}</div>;
   const full = info && info.memberCount >= info.maxMembers;
-  return <form className="form-stack" onSubmit={async e => {
+  return <form className="form-stack" onSubmit={e => {
     e.preventDefault();
-    try {
-      const joined = roomId
-        ? await app.joinRoom({ roomId, username: username.trim(), password })
-        : await app.createRoom({ name: name.trim(), username: username.trim(), maxMembers, password });
-      onDone(joined);
-    } catch { /* API errors are shown by the surrounding dialog. */ }
+    submit(info?.name ?? name.trim(), () => roomId
+      ? app.joinRoom({ roomId, username: username.trim(), password })
+      : app.createRoom({ name: name.trim(), username: username.trim(), maxMembers, password }));
   }}>
     {info ? <div className="join-summary"><strong>{info.name}</strong><span><UsersRound size={15} />{info.memberCount} / {info.maxMembers}{info.hasPassword && <KeyRound size={15} />}</span></div> :
       <label>{t("房间名称")}<input value={name} onChange={e => setName(e.target.value)} placeholder={t("给你的房间起个名字")} maxLength={64} required pattern=".*\S.*" /></label>}

@@ -4,7 +4,7 @@ import { Activity, AudioLines, Check, Copy, Crown, Headphones, HeadphoneOff, Loc
 import type { MeshChat, Member } from "../state/useMeshChat";
 import { Button } from "./ui/Button";
 import { Dialog } from "./Dialog";
-import type { SettingsTab } from "./Lobby";
+import type { SettingsTab } from "../state/navigation";
 import { qualityName, roomStatusText, routeName, rtcStateName } from "./connectionLabels";
 import { isMemberSpeaking, speakingFirst } from "./memberDisplay";
 
@@ -130,7 +130,7 @@ export function Room({ app, onSettings, onLeave }: { app: MeshChat; onSettings(t
         }} placeholder={t("输入消息…")} /><Button size="icon" disabled={!text.trim() || !mesh} aria-label={t("发送消息")}><Send size={17} /></Button></form>
     </section></div>
     <p className="room-note"><Activity size={15} />{t("点击成员可查看连接诊断或调节音量。")}</p>
-    {manage && <Dialog title={t("房间设置")} onClose={() => setManage(false)}>{app.error && <p role="alert" className="inline-feedback">{message(app.error)}</p>}<Management app={app} onDone={() => setManage(false)} /></Dialog>}
+    {manage && <Dialog title={t("房间设置")} onClose={() => setManage(false)}><Management app={app} onDone={() => setManage(false)} /></Dialog>}
     {participant && <Dialog title={t("成员详情")} onClose={() => setSelected("")}><Details key={participant.participantId} app={app} person={participant} /></Dialog>}
     {invite && <Dialog title={t("房间邀请链接")} onClose={() => setInvite("")}><label>{t("复制以下链接")}<input readOnly value={invite} onFocus={e => e.target.select()} /></label></Dialog>}
   </main>;

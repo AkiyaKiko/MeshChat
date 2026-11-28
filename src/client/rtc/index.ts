@@ -3,6 +3,7 @@ import { RoomChat } from './chat';
 import { assessQuality, connectionRoute, initialStats, isConnected, limitBitrate, sampleStats } from './diagnostics';
 import type { PreviousSample, QualityHistory } from './diagnostics';
 import { customTurnServer } from './turn';
+import { logger } from '../state/debug';
 import type { MeshOptions, MeshSettings, PeerStats, Signal } from './types';
 export * from './types';
 
@@ -50,9 +51,13 @@ export class MeshTransport {
   constructor(private options: MeshOptions) {
     this.settings = options.settings;
     this.username = options.username;
-    this.audio = new RoomAudio(this.settings, () => this.publish(), () => {
+    this.audio = new RoomAudio(this.settings, () => this.publish(), (reason, details) => {
+      logger.warn('audio', 'RNNoise fallback', { ...details, reason });
       options.onError('增强降噪不可用，详情见音频设置。');
-    });
+    }, () => {
+      logger.warn('audio', 'Noise gate unavailable');
+      options.onError('噪声门无法启动，已旁路。');
+    }, () => { void this.syncMicrophoneTrack().catch(error => this.report(error)); });
     this.chat = new RoomChat(options.roomId, options.selfId, () => this.publish(), options.onError, options.onMessage);
     this.chat.shareHistory = this.settings.shareHistory;
     this.levelTimer = window.setInterval(() => this.meter(), METER_INTERVAL_MS);
@@ -98,7 +103,11 @@ export class MeshTransport {
       const baseline = p.sample;
       const stats = await sampleStats(p.pc, periodic ? baseline : {});
       if (!this.active(p) || baseline !== p.sample) return;
-      if (periodic) assessQuality(p.quality, stats);
+      if (periodic) {
+        const before = p.quality.quality;
+        assessQuality(p.quality, stats);
+        if (p.quality.quality !== before) logger.info('webrtc', 'Peer connection quality changed', { quality: p.quality.quality });
+      }
       p.stats = { ...stats, quality: p.quality.quality, speaking: p.stats.speaking };
       this.publish();
       await limitBitrate(p.audio?.sender, this.settings, stats);
@@ -106,6 +115,8 @@ export class MeshTransport {
     finally { p.polling = false; }
   }
   setUsername(value: string) { this.username = value; }
+  setMonitor(enabled: boolean) { return this.audio.setMonitor(enabled); }
+  calibrateGate() { return this.audio.calibrateGate(); }
   setMuted(value: boolean) {
     this.audio.setMuted(value);
     if (!value && !this.audio.ready) void this.startMicrophone().catch(e => this.report(e));
@@ -174,6 +185,7 @@ export class MeshTransport {
     this.publish();
   }
   private create(id: string) {
+    logger.info('webrtc', 'Creating peer connection');
     const pc = new RTCPeerConnection(DIRECT);
     const p: Peer = { id, pc, polite: this.options.selfId > id, makingOffer: false, ignoreOffer: false,
       pendingCandidates: [], incoming: Promise.resolve(), stats: initialStats(pc), sample: {}, polling: false,
@@ -268,6 +280,7 @@ export class MeshTransport {
   private connectionChanged(p: Peer) {
     if (!this.active(p)) return;
     const pc = p.pc;
+    logger.debug('webrtc', 'Peer transport state changed', { ice: pc.iceConnectionState, connection: pc.connectionState });
     p.stats.route = connectionRoute(pc);
     p.stats.connectionState = pc.connectionState;
     p.stats.iceState = pc.iceConnectionState;
@@ -282,14 +295,19 @@ export class MeshTransport {
       void this.measure(p);
     } else if (pc.iceConnectionState === 'failed' || pc.connectionState === 'failed') this.considerRelay(p);
     else if (pc.iceConnectionState === 'disconnected') {
-      pc.restartIce();
+      this.restartIce(pc);
       this.schedule(p, 10000);
     }
     this.publish();
   }
   private reconnect = () => {
-    for (const p of this.peers.values()) if (this.broken(p)) { p.pc.restartIce(); this.schedule(p, 12000); }
+    for (const p of this.peers.values()) if (this.broken(p)) { this.restartIce(p.pc); this.schedule(p, 12000); }
   };
+
+  private restartIce(pc: RTCPeerConnection) {
+    logger.info('webrtc', 'Restarting ICE');
+    pc.restartIce();
+  }
   private get relayAllowed() {
     return this.settings.relayPolicy !== 'direct' && Boolean(this.settings.turnUrl.trim());
   }
@@ -299,7 +317,7 @@ export class MeshTransport {
       return;
     }
     if (!this.relayAllowed || p.declined) {
-      if (Date.now() - p.lastAttempt > 15000) { p.lastAttempt = Date.now(); p.pc.restartIce(); }
+      if (Date.now() - p.lastAttempt > 15000) { p.lastAttempt = Date.now(); this.restartIce(p.pc); }
       return;
     }
     if (p.requestSent) return;
@@ -319,6 +337,7 @@ export class MeshTransport {
     }
   }
   allowRelay(id: string) {
+    logger.info('webrtc', 'TURN relay accepted');
     const p = this.peers.get(id);
     if (!p || !this.relayAllowed) return;
     p.prompt = false;
@@ -341,6 +360,7 @@ export class MeshTransport {
     this.publish();
   }
   denyRelay(id: string) {
+    logger.info('webrtc', 'TURN relay declined');
     const p = this.peers.get(id);
     if (!p) return;
     this.options.sendSignal(id, { relay: 'decline' });
@@ -364,7 +384,7 @@ export class MeshTransport {
       const server = customTurnServer(this.settings);
       if (!server) return;
       p.pc.setConfiguration({ ...DIRECT, iceServers: [...stunServers, server] });
-      p.pc.restartIce();
+      this.restartIce(p.pc);
     } catch { this.options.onError('TURN 服务测试失败。'); }
   }
   async testTurn(): Promise<boolean> {
@@ -401,6 +421,7 @@ export class MeshTransport {
     p.pc.onconnectionstatechange = p.pc.oniceconnectionstatechange = null;
     this.chat.remove(id);
     p.pc.close();
+    logger.info('webrtc', 'Peer connection closed');
     this.audio.detach(id);
   }
   close(withLeaveSound = false) {

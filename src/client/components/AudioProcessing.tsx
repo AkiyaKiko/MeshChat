@@ -19,6 +19,10 @@ const issues = {
   output: "RNNoise 产生了无效的音频输出。",
 } as const;
 const labels = { echoCancellation: "回声消除", noiseSuppression: "噪声抑制", autoGainControl: "自动增益" } as const;
+function mobileAudioDevice() {
+  return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
 
 export function AudioProcessing({ mode, audio, busy, change }: {
   mode: AudioProcessingMode; audio?: AudioDiagnostics; busy: boolean; change(mode: AudioProcessingMode): void;
@@ -36,6 +40,7 @@ export function AudioProcessing({ mode, audio, busy, change }: {
       ? t("RNNoise 在浏览器本地处理麦克风。首次使用约需加载 3.5 MB 模型，并增加约 30 ms 处理延迟及少量 CPU 开销。")
       : t("使用浏览器原生回声消除、降噪和自动增益。")}</p>
     {mode === "enhanced" && <p className="form-note">{t("增强模式由 RNNoise 降噪。若停顿时背景噪声变大，可尝试关闭自动增益。")}</p>}
+    {mode === "enhanced" && mobileAudioDevice() && <p className="form-note audio-battery">{t("增强降噪会持续使用设备 CPU。长时间使用可能增加耗电量和设备温度；可随时切回标准模式。")}</p>}
     {audio ? <details className="audio-diagnostics" open>
       <summary>{t("音频诊断")}</summary>
       <p className="form-note" role="status">{t(statusLabel[audio.status])}{audio.status === "unavailable" && <> · {t("正在使用或恢复标准模式")}</>}</p>

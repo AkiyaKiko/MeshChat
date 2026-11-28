@@ -116,7 +116,11 @@ test("three browser sessions share a protected voice room and sync chat history"
   await alice.getByRole("button", { name: "房间设置" }).click();
   await alice.getByRole("button", { name: "关闭房间", exact: true }).click();
   await alice.getByRole("button", { name: "确认关闭" }).click();
-  await expect(bob.getByRole("alert")).toContainText("房主已关闭房间");
+  await expect(bob.getByRole("alert")).toBeVisible();
+  await expect(bob).toHaveURL(new URL("/", link).href);
+  await expect(bob.getByRole("region", { name: "当前房间" })).toHaveCount(0);
+  expect(await bob.evaluate(() => sessionStorage.getItem("meshchat.activeRoom"))).toBeNull();
+  expect((await bob.request.get("/api/rooms/" + new URL(link).pathname.split("/").pop())).status()).toBe(404);
   await expect(alice.getByRole("heading", { name: "语音大厅." })).toBeVisible();
   await Promise.all([alice.context().close(), bob.context().close(), carol.context().close()]);
 });
@@ -232,7 +236,7 @@ test("Standard and Enhanced share the live audio track and recover from processo
     await expect.poll(async () => (await evidence()).enabled).toBe(true);
     expect(await evidence()).toMatchObject({ trackId: before.trackId, peers: 1, contexts: 1, sockets: 1,
       negotiations: before.negotiations, iceRestarts: 0, worklets: 2, enabled: true });
-    await alice.getByRole("button", { name: "关闭设置", exact: true }).click();
+    await alice.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "当前房间", exact: true }).click();
     await expect(alice.getByRole("log")).toContainText("模式切换前的聊天");
     await send(alice, "回退后继续通信");
     await expect(bob.getByRole("log")).toContainText("回退后继续通信");
@@ -319,7 +323,14 @@ test("lobby navigation preserves the live room, consumes updates and releases th
     const other = await create(request);
     await alice.getByLabel("邀请链接或房间 ID").fill(other.room.id);
     await alice.getByRole("button", { name: "加入房间", exact: true }).click();
-    await expect(alice.getByRole("alert")).toContainText("请先离开当前房间");
+    const admission = alice.getByRole("dialog", { name: "加入房间" });
+    await admission.getByLabel("房间内昵称").fill("Keep this nickname");
+    await admission.getByRole("button", { name: "加入房间", exact: true }).click();
+    const confirmation = alice.getByRole("dialog", { name: "切换房间？" });
+    await expect(confirmation).toContainText("保留连接测试");
+    await confirmation.getByRole("button", { name: "取消" }).click();
+    await expect(admission.getByLabel("房间内昵称")).toHaveValue("Keep this nickname");
+    await admission.getByRole("button", { name: "关闭弹窗" }).click();
     await send(bob, "大厅收到的消息");
     const notice = alice.getByRole("complementary", { name: "消息通知" });
     await expect(notice.getByRole("button", { name: /保留连接测试.*Bob.*大厅收到的消息/ })).toBeVisible();
@@ -378,7 +389,7 @@ test("notification preferences use explicit permission and route system clicks t
   const bob = await joinInBrowser(browser, link, "Bob");
   try {
     await expect(alice.getByText("已连接 1 人")).toBeVisible();
-    await alice.getByRole("button", { name: "偏好设置", exact: true }).click();
+    await alice.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "设置", exact: true }).click();
     await alice.getByRole("button", { name: "通知", exact: true }).click();
     await expect(alice.getByText("尚未授权系统通知。")).toBeVisible();
     expect((await state()).requests).toBe(0);
@@ -388,6 +399,7 @@ test("notification preferences use explicit permission and route system clicks t
     await alice.getByRole("switch", { name: "消息声音" }).uncheck();
     await alice.getByRole("button", { name: "保存设置" }).click();
     await expect(alice.getByRole("dialog")).toHaveCount(0);
+    await alice.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "当前房间", exact: true }).click();
     const toasts = alice.getByRole("complementary", { name: "消息通知" });
     await send(bob, "房间前台消息");
     await expect(alice.getByRole("log")).toContainText("房间前台消息");
@@ -505,7 +517,7 @@ test("custom TURN gathers a real relay candidate without sending credentials to 
   await expect(page.getByText("信令已连接")).toBeVisible();
   const requests: string[] = [];
   page.on("request", request => requests.push(request.url() + (request.postData() ?? "")));
-  await page.getByRole("button", { name: "偏好设置", exact: true }).click();
+  await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "设置", exact: true }).click();
   await page.getByRole("button", { name: "网络", exact: true }).click();
   const probe = page.getByRole("button", { name: "应用并测试 TURN" });
   await expect(probe).toBeDisabled();
@@ -516,4 +528,43 @@ test("custom TURN gathers a real relay candidate without sending credentials to 
   await expect(page.getByRole("status")).toContainText("已成功获取 TURN 中继候选地址", { timeout: 15_000 });
   expect(requests).toEqual([]);
   expect(await page.evaluate(() => localStorage.getItem("meshchat.settings.v1"))).not.toMatch(/turnUrl|turnPassword|turnUsername/);
+});
+
+test("direct room navigation keeps form data on cancel and only leaves once on confirmation", async ({ page, request }) => {
+  const original = await createInBrowser(page, "Original voice room");
+  const target = await create(request, "correct-password");
+  const destination = "/room/" + target.room.id;
+  const requests: string[] = [];
+  page.on("request", outgoing => { if (outgoing.method() === "POST") requests.push(new URL(outgoing.url()).pathname); });
+  await page.evaluate(path => {
+    history.pushState(null, "", path);
+    dispatchEvent(new PopStateEvent("popstate"));
+  }, destination);
+  const admission = page.getByRole("dialog", { name: "加入房间" });
+  await admission.getByLabel("房间内昵称").fill("Switching member");
+  await admission.getByLabel("房间密码").fill("wrong-password");
+  await admission.getByRole("button", { name: "加入房间", exact: true }).click();
+  const confirmation = page.getByRole("dialog", { name: "切换房间？" });
+  await expect(confirmation).toContainText("Original voice room");
+  await confirmation.getByRole("button", { name: "取消" }).click();
+  await expect(admission.getByLabel("房间密码")).toHaveValue("wrong-password");
+  expect(requests).toEqual([]);
+  expect(await page.evaluate(() => sessionStorage.getItem("meshchat.activeRoom"))).toBe(new URL(original).pathname.split("/").pop());
+  await admission.getByRole("button", { name: "加入房间", exact: true }).click();
+  await confirmation.getByRole("button", { name: "断开并继续" }).click();
+  await expect(page.getByRole("alert")).toContainText("房间密码不正确");
+  await expect(page.getByRole("button", { name: "重新加入 Original voice room" })).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem("meshchat.activeRoom"))).toBeNull();
+  await admission.getByLabel("房间密码").fill("correct-password");
+  await admission.getByRole("button", { name: "加入房间", exact: true }).click();
+  await expect(page.getByRole("heading", { name: target.room.name, exact: true })).toBeVisible();
+  expect(requests.filter(path => path.endsWith("/leave"))).toHaveLength(1);
+  await page.getByRole("button", { name: "音频设置", exact: true }).click();
+  await expect(page).toHaveURL(/\/settings\/audio$/);
+  const sidebar = page.getByRole("region", { name: "当前房间" });
+  await expect(sidebar).toContainText("信令已连接");
+  await sidebar.getByRole("button", { name: "退出当前房间" }).click();
+  await page.getByRole("dialog", { name: "退出当前房间？" }).getByRole("button", { name: "退出当前房间" }).click();
+  await expect(sidebar).toHaveCount(0);
+  await expect(page).toHaveURL(/\/settings\/audio$/);
 });

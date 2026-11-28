@@ -30,6 +30,7 @@
 		"typescript": "5.9.3",
 		"typescript-eslint": "8.74.0",
 		"vite": "^7.0.0",
+		"vite-plugin-pwa": "1.2.0",
 		"vitest": "^4.1.12",
 		"wrangler": "4.168.0"
 	},
@@ -43,8 +44,10 @@
 		"lint": "eslint .",
 		"preview": "pnpm run build && vite preview",
 		"test": "vitest run",
-		"test:audio": "node tests/audio/rnnoise-benchmark.mjs",
-		"test:e2e": "playwright test"
+		"test:audio": "node tests/audio/rnnoise-smoke.mjs",
+		"test:audio:benchmark": "node tests/audio/rnnoise-benchmark.mjs",
+		"test:e2e": "playwright test",
+		"test:turn": "playwright test --grep \"custom TURN\""
 	},
 	"type": "module"
 }

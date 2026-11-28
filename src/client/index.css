@@ -2,6 +2,7 @@
   font-family: Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   line-height: 1.5;
   tab-size: 4;
+  scrollbar-gutter: stable;
   -webkit-text-size-adjust: 100%;
   color-scheme: light;
   color: var(--ink);

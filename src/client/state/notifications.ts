@@ -1,5 +1,7 @@
-import { useEffect, useEffectEvent, useState } from 'react'
+import { useEffect, useEffectEvent } from 'react'
 import type { IncomingMessage } from './roomClient'
+import { logger } from './debug'
+import { dismissToast, pushToast, toasts } from './toasts'
 
 export function desktopPermission(): NotificationPermission | 'unsupported' {
   return typeof Notification === 'undefined' ? 'unsupported' : Notification.permission
@@ -8,7 +10,11 @@ export function desktopPermission(): NotificationPermission | 'unsupported' {
 export async function requestDesktopPermission() {
   const current = desktopPermission()
   if (current !== 'default') return current
-  try { return await Notification.requestPermission() }
+  try {
+    const permission = await Notification.requestPermission()
+    logger.info('notifications', 'Notification permission changed', { permission })
+    return permission
+  }
   catch { return desktopPermission() }
 }
 
@@ -24,6 +30,7 @@ export interface MessageToast {
 export function deliverNotification(event: IncomingMessage, view: { hidden: boolean; viewingRoom: boolean },
   callbacks: { toast(value: MessageToast): void; open(roomId: string): void }) {
   if (view.viewingRoom && !view.hidden) return
+  logger.debug('notifications', 'Incoming message notification evaluated')
   const { message, room, settings } = event
   const chars = Array.from(message.content.replace(/\s+/g, ' '))
   const preview = chars.length > 140 ? chars.slice(0, 140).join('') + '…' : chars.join('')
@@ -45,6 +52,7 @@ export function deliverNotification(event: IncomingMessage, view: { hidden: bool
         callbacks.open(room.id)
       }
       notification.onerror = toast
+      logger.info('notifications', 'Displayed system notification')
       return
     } catch { /* Some browsers expose the API but only allow persistent notifications. */ }
   }
@@ -52,21 +60,23 @@ export function deliverNotification(event: IncomingMessage, view: { hidden: bool
 }
 
 export function useMessageNotifications(subscribe: (listener: (event: IncomingMessage) => void) => () => void,
-  isViewing: (roomId: string) => boolean, onOpen: (roomId: string) => void) {
-  const [toasts, setToasts] = useState<MessageToast[]>([])
+  activeRoom: string | undefined, viewingRoom: string | undefined, onOpen: (roomId: string) => void) {
   const open = useEffectEvent(onOpen)
   const receive = useEffectEvent((event: IncomingMessage) => {
-    deliverNotification(event, { hidden: document.hidden, viewingRoom: isViewing(event.room.id) }, {
-      toast: item => setToasts(items => [...items, item].slice(-3)),
+    deliverNotification(event, { hidden: document.hidden, viewingRoom: viewingRoom === event.room.id }, {
+      toast: item => {
+        if (activeRoom !== item.roomId || viewingRoom === item.roomId) return
+        pushToast({ type: 'info', key: 'message:' + item.id, title: item.roomName,
+          description: item.username + ' · ' + item.preview, duration: Math.max(0, item.expiresAt - Date.now()),
+          message: { roomId: item.roomId, open: () => open(item.roomId) } })
+      },
       open: id => open(id),
     })
   })
   useEffect(() => subscribe(event => receive(event)), [subscribe])
   useEffect(() => {
-    if (!toasts.length) return
-    const timeout = window.setTimeout(() => setToasts(items => items.filter(item => item.expiresAt > Date.now())),
-      Math.max(0, toasts[0].expiresAt - Date.now()))
-    return () => clearTimeout(timeout)
-  }, [toasts])
-  return { toasts, dismiss: (id: string) => setToasts(items => items.filter(item => item.id !== id)) }
+    for (const item of toasts.getState().items) {
+      if (item.message && (item.message.roomId !== activeRoom || item.message.roomId === viewingRoom)) dismissToast(item.id)
+    }
+  }, [activeRoom, viewingRoom])
 }

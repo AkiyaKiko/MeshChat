@@ -1,20 +1,22 @@
 import { useI18n } from "../i18n";
-import { AudioLines, Cable, ChevronRight, Clock3, Headphones, History, Link2, LogIn, Plus, Radio, Settings2, ShieldCheck, SlidersHorizontal, Waypoints } from "lucide-react";
+import { AudioLines, Cable, ChevronRight, Headphones, Link2, LogIn, Plus, Settings2, ShieldCheck, SlidersHorizontal, Waypoints } from "lucide-react";
 import { useState } from "react";
 import { Button } from "./ui/Button";
 import { MeshArt } from "./MeshArt";
 import type { MeshSettings } from "../rtc/types";
 import { policyName } from "./connectionLabels";
-
-export type SettingsTab = "audio" | "network" | "notifications" | "privacy";
-export type Recent = { id: string; name: string; date: number };
+import type { SettingsTab } from "../state/navigation";
+import type { RoomInfo } from "../state/protocol";
+import { RecentRooms } from "./RecentRooms";
 
 type Props = {
-  settings: MeshSettings; recent: Recent[];
-  onCreate(): void; onJoin(value: string): void; onSettings(tab: SettingsTab): void; onClear(): void;
+  settings: MeshSettings;
+  recentRoom?: { id: string; name: string; count: number };
+  checkRoom(id: string): Promise<RoomInfo>;
+  onCreate(): void; onJoin(value: string): void; onSettings(tab: SettingsTab): void;
 };
-export function Lobby({ settings, recent, onCreate, onJoin, onSettings, onClear }: Props) {
-  const { t, language } = useI18n();
+export function Lobby({ settings, recentRoom, checkRoom, onCreate, onJoin, onSettings }: Props) {
+  const { t } = useI18n();
   const [invite, setInvite] = useState("");
   return <main className="main lobby">
     <header className="page-heading"><div className="heading-line"><span className="heading-rule" /><span>{t("房间工作台")}</span></div>
@@ -36,9 +38,7 @@ export function Lobby({ settings, recent, onCreate, onJoin, onSettings, onClear 
       </article>
     </section>
     <div className="detail-grid">
-      <section className="detail-section"><div className="section-head"><h2><History />{t("最近访问")}</h2>{recent.length > 0 && <button className="text-action" onClick={onClear}>{t("清除记录")}</button>}</div>
-        <div className="recent-panel">{recent.length === 0 ? <div className="empty-recent"><div className="empty-icon"><Clock3 /></div><h3>{t("还没有访问过房间")}</h3><p>{t("加入过的房间会出现在此浏览器中。")}</p></div> : <ul>{recent.map(item => <li key={item.id}><button className="recent-entry" onClick={() => onJoin(item.id)}><span className="small-tile"><Radio /></span><span><strong>{item.name}</strong><small>{new Date(item.date).toLocaleString(language, { month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit" })}</small></span><ChevronRight size={16} /></button></li>)}</ul>}</div>
-      </section>
+      <RecentRooms room={recentRoom} check={checkRoom} join={onJoin} />
       <section className="detail-section"><div className="section-head"><h2><SlidersHorizontal />{t("设备与连接")}</h2><button className="text-action" onClick={() => onSettings("audio")}><Settings2 size={14} />{t("设置")}</button></div>
         <div className="equipment-panel">
           <button onClick={() => onSettings("audio")}><span className="small-tile"><Headphones /></span><strong>{t("音频设备")}</strong><span>{t("检查与调节")}</span><ChevronRight /></button>

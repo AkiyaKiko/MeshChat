@@ -19,15 +19,23 @@ pnpm dev
 
 - 创建或加入房间时，服务端自动分配临时成员 ID 和独立的访问凭证。凭证最长有效 8 小时，仅存于浏览器的 `sessionStorage`。房间保存凭证的 SHA-256 摘要。断线或刷新后，有效成员可在 45 秒宽限期内恢复。
 - 房间密码用于控制新成员加入，通过 PBKDF2 和随机盐存储验证值。房主可修改密码、暂停新成员加入、移出成员或关闭房间。房主离开后，权限转给最早加入且仍在线的成员。最后一人断开后，房间保留 45 秒供重连。
-- 生产环境通过 Cloudflare STUN 尝试 IPv4 或 IPv6 直连。“偏好设置 → 网络”支持填写一个或多个自定义 `turn:` 或 `turns:` 地址，用逗号或空格分隔。填写用户名和密码后，可在房间内测试是否获得中继候选。未配置 TURN 时走直连。TURN 配置保留在当前页面内存里。
+- 生产环境通过 Cloudflare STUN 尝试 IPv4 或 IPv6 直连。“设置 → 网络”支持填写一个或多个自定义 `turn:` 或 `turns:` 地址，用逗号或空格分隔。填写用户名和密码后，可在房间内测试是否获得中继候选。未配置 TURN 时走直连。TURN 账号和密码保留在当前页面内存里。
 - 语音使用浏览器原生 DTLS-SRTP，文字使用 DataChannel DTLS。生产 HTTP 和信令 WebSocket 通过 HTTPS / WSS 传输。第一版信任信令服务对 SDP 指纹的转发。
 - 新成员可向在线成员同步最近 100 条消息。文字记录只存在于页面内存。语言、主题、音频偏好和最多 5 条最近访问记录保存在浏览器。服务端通过 SQLite Durable Object 保存有期限的房间数据。
-- 返回大厅、打开设置或使用浏览器前进和后退时，当前房间继续收发语音和文字。大厅里的房间卡片显示连接、在线人数和麦克风状态。点击“返回当前房间”即可继续，点击房间里的“离开房间”才会退出。
-- 在“偏好设置 → 通知”可分别控制消息声音、页面内通知、系统通知和系统通知静默。离开房间页面时，远端新消息可在大厅提示。标签页隐藏时优先使用已授权的系统通知。权限只在点击“启用系统通知”后请求。系统通知需要页面保持打开，浏览器关闭后目前没有 Push 通知。
+- 大厅、当前房间和 `/settings` 是独立页面，浏览器前进和后退不会断开当前通话。提交其他房间的加入或创建表单时需确认切换，取消会保留已填写内容。大厅和设置侧栏提供快捷退出。最近访问房间会核对在线人数和是否仍可访问，已结束的房间可单独从本地历史删除。
+- 在“设置 → 通知”可分别控制消息声音、页面内通知、系统通知和系统通知静默。离开房间页面时，远端新消息可通过 Toast 提示。标签页隐藏时优先使用已授权的系统通知。权限只在点击“启用系统通知”后请求。系统通知需要页面保持打开。
 - 聊天框上方显示正在输入的成员。说话人优先排序，弱连接会在头像卡片上显示图标和文字。这些显示都在浏览器内完成。
-- “偏好设置 → 音频”提供两种处理模式。默认的 Standard 使用浏览器原生回声消除、降噪和自动增益。Enhanced 在关闭原生降噪后，通过本站提供的 RNNoise 模型在浏览器内处理麦克风。回声消除和自动增益仍可单独设置。
+- “设置 → 音频”提供两种处理模式。默认的 Standard 使用浏览器原生回声消除、降噪和自动增益。Enhanced 在关闭原生降噪后，通过本站提供的 RNNoise 模型在浏览器内处理麦克风。回声消除和自动增益仍可单独设置。
 - Enhanced 需要兼容的 AudioWorklet、WebAssembly SIMD 和 48 kHz 音频上下文，也需要浏览器确认原生降噪已关闭。首次使用加载约 3.5 MB 的模型，处理延迟约 30 ms。不可用或运行出错时会显示原因，并恢复 Standard。
 - RNNoise 在本机处理音频，不上传原始音频。说话高亮和排序由本地检测驱动。第三方声明随应用分发。 [许可证](public/licenses/audio-neural-denoise-LICENSE.txt) · [版权声明](public/licenses/audio-neural-denoise-NOTICE.txt)
+- 两种模式都能使用可选噪声门。噪声门默认关闭，支持自动估计底噪和手动 dBFS 阈值。麦克风设置可以用耳机试听实际处理后的输入。手机和平板在增强模式下会显示 CPU 和电池使用提示。
+- “设置 → 调试”可以开启本地调试控制台，从顶部按钮打开并按级别或模块筛选，最多保留当前页面的 2000 条日志。可复制 JSONL。调试日志不包括成员凭证、聊天内容、原始音频、SDP 或 ICE 候选原文。
+
+## 安装应用
+
+用浏览器打开 HTTPS 部署地址，或通过 `pnpm run preview` 在本机验证安装。点击顶部“安装 MeshChat”，支持原生安装的浏览器会提供系统提示。iPhone 或 iPad 可通过 Safari 分享菜单选择“添加到主屏幕”。安装后可离线打开应用外壳，加入房间和通话仍需网络。
+
+Service Worker 缓存应用静态资源，首次使用增强模式后可缓存本站的 RNNoise 权重。房间 API 和 WebSocket 始终走网络。发现新版本时可以通过通知或顶部按钮查看更新。退出当前房间后可手动应用更新。
 
 ## 开发命令
 
@@ -41,20 +49,23 @@ pnpm dev
 | `pnpm lint` | 检查源码、测试和构建配置 |
 | `pnpm test` | 运行 Vitest 单元测试 |
 | `pnpm test:e2e` | 运行 Playwright 端到端测试 |
-| `pnpm test:audio` | 对已构建的 RNNoise Worklet 运行离线音频基准 |
+| `pnpm test:audio` | 对已构建的 RNNoise Worklet 运行确定性冒烟测试 |
+| `pnpm test:audio:benchmark` | 手动比较语音样本的降噪效果和处理时间 |
+| `pnpm test:turn` | 单独运行需要实际 TURN 服务的中继检查 |
 
-首次运行端到端测试时安装 Chromium。
+首次运行端到端测试时安装 Chromium，并构建 PWA 测试使用的生产静态资源。
 
 ```sh
 pnpm exec playwright install chromium
+pnpm check
 pnpm test:e2e
 ```
 
 Playwright 自行启动和关闭本地服务，运行前需释放 5173。测试使用隔离的浏览器会话和虚拟麦克风。设置 `PLAYWRIGHT_CHANNEL=chrome` 可使用已安装的 Chrome。
 
-在 `pnpm run build` 或 `pnpm check` 完成后运行 `pnpm test:audio`，比较纯人声、混入风扇声或键盘声、纯背景声及数字静音的本地输出。
+在 `pnpm run build` 或 `pnpm check` 完成后运行 `pnpm test:audio`。需要比较纯人声、风扇声、键盘声和纯背景声时运行 `pnpm test:audio:benchmark`。
 
-要在本地运行实际 TURN 中继用例，启动你自己的测试 TURN 服务，将 `PLAYWRIGHT_TURN_URL`、`PLAYWRIGHT_TURN_USERNAME` 和 `PLAYWRIGHT_TURN_PASSWORD` 传给 Playwright。CI 在 runner 上临时启动 Pion TURN 来运行该用例。
+要在本地运行实际 TURN 中继用例，将 `PLAYWRIGHT_TURN_URL`、`PLAYWRIGHT_TURN_USERNAME` 和 `PLAYWRIGHT_TURN_PASSWORD` 传给 `pnpm test:turn`。默认 CI 使用虚拟麦克风，并在未提供环境变量时跳过真实中继。可手动触发 [TURN 集成工作流](.github/workflows/turn.yml)，由 runner 临时启动 Pion TURN。
 
 ## CI 和发布
 

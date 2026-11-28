@@ -1,6 +1,7 @@
-import { audioEffects, type AudioDiagnostics, type AudioProcessingIssue, type AudioProcessingMode, type MeshSettings } from './types';
+import { audioEffects, type AudioDiagnostics, type AudioProcessingIssue, type AudioProcessingMode, type GateDiagnostics, type MeshSettings } from './types';
 import { DenoiseError, DenoiseNode, RNNOISE_SAMPLE_RATE } from './denoise';
 import { rmsToDbfs, signalRms, VoiceActivityDetector } from './voiceActivity';
+import { logger, type DebugDetails } from '../state/debug';
 
 type SinkContext = AudioContext & { setSinkId?: (id: string) => Promise<void> };
 const membershipTones = { join: [523.25, 783.99], leave: [659.25, 440] };
@@ -25,6 +26,9 @@ function unit(value: number) {
 export class RoomAudio {
   private context?: SinkContext;
   private output?: GainNode;
+  private playback?: AudioNode;
+  private monitor?: GainNode;
+  private monitoring = false;
   private sink?: HTMLAudioElement;
   private input?: MediaStream;
   private source?: MediaStreamAudioSourceNode;
@@ -37,6 +41,10 @@ export class RoomAudio {
   private inputActivity = new VoiceActivityDetector();
   private captureRequest?: AbortController;
   private enhancer?: DenoiseNode;
+  private gate?: AudioWorkletNode;
+  private gateLoading?: Promise<void>;
+  private gateAttempted = false;
+  private nextMeterLog = 0;
   private processing: AudioDiagnostics = { mode: 'standard', status: 'standard', rnnoise: false, rms: 0, peak: 0, clipping: false };
   private requestedMute = false;
   private pushActive = false;
@@ -44,7 +52,9 @@ export class RoomAudio {
   private nextCueAt = 0;
   deafened = false;
 
-  constructor(private settings: MeshSettings, private changed: () => void, private trouble: (reason: AudioProcessingIssue) => void = () => {}) {
+  constructor(private settings: MeshSettings, private changed: () => void,
+    private trouble: (reason: AudioProcessingIssue, details?: DebugDetails) => void = () => {},
+    private gateTrouble: () => void = () => {}, private trackChanged: () => void = () => {}) {
     document.addEventListener('pointerdown', this.resume);
     document.addEventListener('keydown', this.resume);
     window.addEventListener('blur', this.releasePush);
@@ -56,17 +66,20 @@ export class RoomAudio {
   get selfSpeaking() { return !this.muted && this.inputActivity.speaking; }
   get diagnostics() { return { ...this.processing, sampleRate: this.context?.sampleRate }; }
   sampleInput(now: number) {
-    if (this.muted) {
-      this.inputActivity.reset();
-      return 0;
-    }
-    const rms = readRms(this.analyser, this.samples);
+    if (this.muted && !this.monitoring) { this.inputActivity.reset(); return 0; }
+    const volume = unit(this.settings.inputVolume);
+    const rms = readRms(this.analyser, this.samples) * volume;
     let peak = 0;
     for (const sample of this.samples) if (Number.isFinite(sample)) peak = Math.max(peak, Math.abs(sample));
     this.processing.rms = rms;
-    this.processing.peak = peak;
-    this.processing.clipping = peak >= 0.999;
-    this.inputActivity.update(rmsToDbfs(rms), now);
+    this.processing.peak = peak * volume;
+    this.processing.clipping = this.processing.peak >= 0.999;
+    if (this.muted) this.inputActivity.reset();
+    else this.inputActivity.update(rmsToDbfs(rms), now);
+    if (now >= this.nextMeterLog) {
+      this.nextMeterLog = now + 2500;
+      logger.debug('audio', 'Microphone meter', { rms, peak: this.processing.peak, clipping: this.processing.clipping });
+    }
     return Math.min(1, rms * 4);
   }
   isSpeaking(id: string, now: number) {
@@ -89,17 +102,17 @@ export class RoomAudio {
     try { ctx = new AudioContext({ sampleRate: RNNOISE_SAMPLE_RATE }) as SinkContext; }
     catch { ctx = new AudioContext() as SinkContext; }
     this.context = ctx;
+    logger.info('audio', 'AudioContext created', { sampleRate: ctx.sampleRate });
     this.output = ctx.createGain();
     this.output.gain.value = this.deafened ? 0 : unit(this.settings.outputVolume);
     if (!ctx.setSinkId && 'setSinkId' in HTMLMediaElement.prototype) {
       const sinkNode = ctx.createMediaStreamDestination();
-      this.output.connect(sinkNode);
+      this.playback = sinkNode;
       this.sink = new Audio();
       this.sink.autoplay = true;
       this.sink.srcObject = sinkNode.stream;
-    } else {
-      this.output.connect(ctx.destination);
-    }
+    } else this.playback = ctx.destination;
+    this.output.connect(this.playback);
     if (this.settings.outputDevice) void this.selectOutput(this.settings.outputDevice).catch(() => {});
     this.resume();
     return ctx;
@@ -125,8 +138,8 @@ export class RoomAudio {
         this.processing = { ...this.processing, status: 'loading', issue: undefined };
         this.changed();
         try {
-          staged = this.enhancer?.healthy ? this.enhancer : await DenoiseNode.create(ctx, signal, reason => {
-            if (this.enhancer && this.enhancer === staged) this.recover(reason);
+          staged = this.enhancer?.healthy ? this.enhancer : await DenoiseNode.create(ctx, signal, (reason, details) => {
+            if (this.enhancer && this.enhancer === staged) this.recover(reason, details);
           });
           if (signal.aborted) return;
           await this.openInput(ctx, settings, 'enhanced', signal, staged);
@@ -135,7 +148,7 @@ export class RoomAudio {
           if (signal.aborted) return;
           issue = error instanceof DenoiseError ? error.reason : 'initialization';
           if (staged && staged !== this.enhancer) { staged.dispose(); staged = undefined; }
-          this.reportFallback(issue);
+          this.reportFallback(issue, error instanceof DenoiseError ? error.details : undefined);
         }
       }
       await this.openInput(ctx, settings, 'standard', signal, undefined, issue);
@@ -145,19 +158,34 @@ export class RoomAudio {
     }
   }
 
-  private reportFallback(issue: AudioProcessingIssue) {
+  private reportFallback(issue: AudioProcessingIssue, details?: DebugDetails) {
     const unavailable = ['sample-rate', 'worklet-unsupported', 'native-ns', 'wasm'].includes(issue);
     this.processing = { ...this.processing, status: unavailable ? 'unavailable' : 'fallback', issue };
     this.changed();
-    this.trouble(issue);
+    if (details) this.trouble(issue, details);
+    else this.trouble(issue);
   }
 
-  private recover(issue: AudioProcessingIssue) {
+  private recover(issue: AudioProcessingIssue, details?: DebugDetails) {
+    const resetContext = this.context?.state === 'closed';
     this.releaseInput();
     this.processing = { ...this.processing, mode: 'standard', rnnoise: false, effects: undefined, track: undefined };
     this.applyMute();
-    this.reportFallback(issue);
-    void this.capture('standard', issue).catch(() => this.trouble('capture'));
+    this.reportFallback(issue, details);
+    if (resetContext) {
+      logger.warn('audio', 'AudioContext closed unexpectedly');
+      const remotes = [...this.remotes].map(([id, remote]) => [id, (remote.element.srcObject as MediaStream).getAudioTracks()[0]] as const);
+      for (const [id] of remotes) this.detach(id);
+      this.disposeGate();
+      this.gateAttempted = false;
+      this.destination?.stream.getTracks().forEach(track => track.stop());
+      this.sink?.pause();
+      if (this.sink) this.sink.srcObject = null;
+      this.context = this.playback = this.output = this.monitor = this.destination = this.sink = undefined;
+      for (const [id, track] of remotes) if (track) this.attach(id, track);
+    }
+    void this.capture('standard', issue).then(() => { if (resetContext && !this.closed) this.trackChanged(); })
+      .catch(() => this.trouble('capture'));
   }
 
   private async openInput(ctx: AudioContext, settings: MeshSettings, mode: AudioProcessingMode, signal: AbortSignal,
@@ -174,6 +202,8 @@ export class RoomAudio {
       if (supported[key]) constraints[key] = { ideal: requested[key] };
     }
     if (mode === 'enhanced') constraints.noiseSuppression = { exact: false };
+    logger.debug('audio', 'Requesting microphone capture', { mode, deviceSelected: Boolean(settings.inputDevice),
+      aec: requested.echoCancellation, ns: requested.noiseSuppression, agc: requested.autoGainControl });
     let input: MediaStream;
     try { input = await media.getUserMedia({ audio: constraints }); }
     catch (error) {
@@ -202,6 +232,8 @@ export class RoomAudio {
           (!Array.isArray(values) || values.some(value => value === requested[key] || (requested[key] && typeof value === 'string')))),
         applied: typeof applied === 'boolean' ? applied : typeof applied === 'string' ? true : undefined };
       }
+      await this.refreshGate();
+      if (signal.aborted) return;
       this.replaceInput(ctx, input, physicalTrack, enhancer);
       committed = true;
       this.processing = {
@@ -211,6 +243,8 @@ export class RoomAudio {
       };
       this.applyMute();
       this.changed();
+      logger.info('audio', 'Microphone chain active', { mode, sampleRate, channelCount, sampleSize, latency,
+        aec: effects.echoCancellation.applied, ns: effects.noiseSuppression.applied, agc: effects.autoGainControl.applied });
     } finally {
       if (!committed) input.getTracks().forEach(t => t.stop());
     }
@@ -234,12 +268,16 @@ export class RoomAudio {
     this.enhancer = enhancer;
     gain.gain.value = unit(this.settings.inputVolume);
     analyser.fftSize = this.samples.length;
-    if (enhancer) {
-      source.connect(enhancer.node);
-      enhancer.node.connect(gain);
-    } else source.connect(gain);
-    gain.connect(analyser);
+    if (enhancer) source.connect(enhancer.node);
+    const processed = enhancer?.node ?? source;
+    processed.connect(analyser);
+    if (this.gate) processed.connect(this.gate).connect(gain);
+    else processed.connect(gain);
     gain.connect(this.destination);
+    if (this.monitoring) {
+      const monitor = this.localMonitor(ctx);
+      if (monitor) gain.connect(monitor);
+    }
   }
 
   private applyMute() {
@@ -247,7 +285,90 @@ export class RoomAudio {
     if (muted) this.resetInputMeter();
     const track = this.track;
     if (track) track.enabled = !muted;
-    for (const t of this.input?.getTracks() ?? []) t.enabled = !muted;
+    for (const t of this.input?.getTracks() ?? []) t.enabled = !muted || this.monitoring;
+  }
+
+  setMonitor(enabled: boolean) {
+    if (enabled === this.monitoring) return true;
+    if (enabled) {
+      if (!this.context || !this.playback || !this.gain || !this.ready) return false;
+      const monitor = this.localMonitor(this.context);
+      if (!monitor) return false;
+      this.gain.connect(monitor);
+      this.resume();
+    } else if (this.monitor) this.gain?.disconnect(this.monitor);
+    this.monitoring = enabled;
+    this.applyMute();
+    logger.info('audio', 'Local microphone monitor', { enabled });
+    return true;
+  }
+
+  private localMonitor(context: AudioContext) {
+    if (!this.playback) return;
+    if (!this.monitor) {
+      this.monitor = context.createGain();
+      this.monitor.gain.value = unit(this.settings.outputVolume) * 0.5;
+      this.monitor.connect(this.playback);
+    }
+    return this.monitor;
+  }
+
+  calibrateGate() {
+    if (!this.ready || (this.muted && !this.monitoring) || this.settings.noiseGateMode !== 'auto' || !this.gate) return false;
+    this.gate.port.postMessage({ type: 'calibrate' });
+    logger.info('audio', 'Noise gate calibration requested');
+    return true;
+  }
+
+  private async refreshGate() {
+    if (!this.context || this.closed) return;
+    if (!this.gate && !this.gateAttempted && this.settings.noiseGateMode !== 'off') {
+      this.gateAttempted = true;
+      const context = this.context;
+      this.gateLoading = (async () => {
+        let timer: number | undefined;
+        try {
+          if (!context.audioWorklet || typeof AudioWorkletNode === 'undefined') throw new Error();
+          const { default: url } = await import('./noiseGate.worklet.ts?worker&url');
+          await Promise.race([context.audioWorklet.addModule(url), new Promise<never>((_, reject) => { timer = window.setTimeout(reject, 7000); })]);
+          if (this.closed) return;
+          const node = new AudioWorkletNode(context, 'meshchat-noise-gate', {
+            numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: 'explicit', outputChannelCount: [1],
+          });
+          this.gate = node;
+          node.port.onmessage = ({ data }: MessageEvent<GateDiagnostics>) => {
+            const before = this.processing.gate;
+            if (before?.open !== data.open) logger.debug('audio', 'Noise gate state changed', { open: data.open });
+            this.processing.gate = data;
+            this.changed();
+          };
+          node.onprocessorerror = () => {
+            const processed = this.enhancer?.node ?? this.source;
+            if (processed && this.gain) { processed.disconnect(node); processed.connect(this.gain); }
+            this.disposeGate();
+            this.gateTrouble();
+            this.changed();
+          };
+          const processed = this.enhancer?.node ?? this.source;
+          if (processed && this.gain) { processed.disconnect(this.gain); processed.connect(node).connect(this.gain); }
+        } catch {
+          if (!this.closed && this.settings.noiseGateMode !== 'off') this.gateTrouble();
+        } finally { window.clearTimeout(timer); }
+      })();
+    }
+    await this.gateLoading;
+    this.gate?.port.postMessage({ type: 'settings', mode: this.settings.noiseGateMode, threshold: this.settings.noiseGateThresholdDbfs });
+  }
+
+  private disposeGate() {
+    if (!this.gate) return;
+    this.gate.onprocessorerror = null;
+    this.gate.port.onmessage = null;
+    this.gate.port.postMessage({ type: 'dispose' });
+    this.gate.port.close();
+    this.gate.disconnect();
+    this.gate = undefined;
+    this.processing.gate = undefined;
   }
   setMuted(value: boolean) {
     this.requestedMute = value;
@@ -306,9 +427,14 @@ export class RoomAudio {
     const previous = this.settings;
     this.settings = settings;
     if (this.gain) this.gain.gain.value = unit(settings.inputVolume);
+    if (this.monitor) this.monitor.gain.value = unit(settings.outputVolume) * 0.5;
     this.setDeafened(this.deafened);
     this.applyMute();
     if (this.context && previous.outputDevice !== settings.outputDevice) await this.selectOutput(settings.outputDevice);
+    if (previous.noiseGateMode !== settings.noiseGateMode || previous.noiseGateThresholdDbfs !== settings.noiseGateThresholdDbfs) {
+      if (settings.noiseGateMode === 'off') this.gateAttempted = false;
+      await this.refreshGate();
+    }
     const modeChanged = previous.audioProcessingMode !== settings.audioProcessingMode;
     const captureChanged = (['inputDevice', ...audioEffects] as const).some(key => previous[key] !== settings[key]);
     if ((this.ready || this.captureRequest) && (modeChanged || captureChanged)) {
@@ -356,6 +482,7 @@ export class RoomAudio {
     this.source?.disconnect();
     this.gain?.disconnect();
     this.analyser?.disconnect();
+    this.gate?.disconnect();
     if (this.enhancer === reuse) reuse?.node.disconnect();
     else this.enhancer?.dispose();
     this.enhancer = undefined;
@@ -370,6 +497,9 @@ export class RoomAudio {
     this.closed = true;
     this.captureRequest?.abort();
     this.releaseInput();
+    this.disposeGate();
+    this.monitor?.disconnect();
+    logger.info('audio', 'Audio capture stopped');
     this.destination?.stream.getTracks().forEach(t => t.stop());
     for (const id of this.remotes.keys()) this.detach(id);
     this.volumes.clear();

@@ -13,9 +13,14 @@ test("switches between three languages and localizes room errors", async ({ brow
     await expect(page.getByRole("heading", { name: "Voice lobby." })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 
-    await page.getByRole("button", { name: "Preferences" }).click();
+    const navigation = page.getByRole("navigation", { name: "Main navigation" });
+    await navigation.getByRole("button", { name: "Settings", exact: true }).click();
     await expect(page.getByRole("switch", { name: "Join and leave sounds" })).toBeChecked();
-    await page.getByRole("button", { name: "Close settings" }).click();
+    await navigation.getByRole("button", { name: "Voice lobby", exact: true }).click();
+    await page.getByRole("button", { name: "Create room", exact: true }).click();
+    await expect(page.getByLabel("Room name")).toBeVisible();
+    await expect(page.getByLabel("Your nickname")).toBeVisible();
+    await page.getByRole("button", { name: "Close dialog" }).click();
     await page.getByRole("textbox", { name: "Invite link or room ID" }).fill("84929858-0a15-49ca-a8cf-791309b46507");
     await page.getByRole("button", { name: "Join room", exact: true }).click();
     await expect(page.getByRole("alert")).toHaveText("The room does not exist or has ended.");

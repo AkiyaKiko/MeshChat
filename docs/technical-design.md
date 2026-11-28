@@ -51,8 +51,8 @@ DataChannel 负责实时聊天、送达确认和最近 100 条历史的同步。
 
 | 模式 | 采集设置 | 本地处理链路 |
 | --- | --- | --- |
-| Standard（默认） | 按用户偏好请求浏览器的 AEC、NS 和 AGC | 麦克风 → 输入 Gain → 发送音轨 |
-| Enhanced | 保留独立的 AEC 和 AGC 设置，要求原生 NS 实际关闭 | 麦克风 → RNNoise AudioWorklet → 输入 Gain → 同一条发送音轨 |
+| Standard（默认） | 按用户偏好请求浏览器的 AEC、NS 和 AGC | 麦克风 → 可选噪声门 → 输入 Gain → 发送音轨与本地监听 |
+| Enhanced | 保留独立的 AEC 和 AGC 设置，要求原生 NS 实际关闭 | 麦克风 → RNNoise AudioWorklet → 可选噪声门 → 输入 Gain → 同一条发送音轨与本地监听 |
 
 一个房间使用一个 AudioContext、一个共享的 MediaStreamDestination 和至多一个正在处理麦克风的 RNNoise 节点。浏览器负责对采集音频做采样率转换。切换时先初始化处理器及新麦克风轨，再断开旧链路、停止旧采集并接入新链路。发送音轨在整个过程中保持同一对象。
 
@@ -60,9 +60,17 @@ DataChannel 负责实时聊天、送达确认和最近 100 条历史的同步。
 
 缺少 AudioWorklet、SIMD、48 kHz 或无法确认原生 NS 已关闭时回退到 Standard。模型、初始化、处理器异常、缓冲异常和非有限输出都会触发诊断及回退。音频设置同时显示请求约束、支持情况、轨道实际设置、采样率、RMS、峰值和削波提示。这些诊断留在本机。浏览器未公开底层设备掉帧时，页面无法直接测量硬件欠载。
 
+RNNoise 继续使用上游对 480 样本帧的分帧与预填充。只要旧环形缓冲的容量和队列足够，变化的渲染块大小可继续使用现有缓冲。帧号跳变、输入重新接入或队列暂时不匹配时，重新分配并预填充静音。队列元数据损坏、重新同步后仍然无效或出现非有限输出时，停止故障节点并回退。日志记录当前和期望帧号、渲染块大小及队列状态。
+
+噪声门默认关闭。手动阈值为 −60 至 −25 dBFS，默认 −48 dBFS，调整即时生效。自动模式使用去噪后信号的 RMS、过零率、一阶差分能量与信噪比作为语音证据。发布版 Worklet 未公开语音概率，因此不绑定其内部 VAD 缓冲。自动模式使用安静期 EMA 估计噪声底，语音和保持期间冻结更新，打开阈值为噪声底加 10 dB，并限制在 −60 至 −31 dBFS。两秒校准采用安静样本的第 35 百分位。噪声门在 AudioWorklet 中运行，进入约 9 ms，保持 200 ms，释放约 250 ms，迟滞 4 dB，最多衰减 27 dB。
+
+头像发言状态独立读取噪声门前的信号，仍使用内部 dBFS 阈值和迟滞。在房监听复用当前音频图，从输入增益后分到本机输出，维持发送轨的静音和 PTT 状态。大厅监听使用临时 RoomAudio，离开音频设置或结束测试时停止采集并关闭 AudioContext。
+
 ## 房间连接与页面导航
 
-App 根据 URL 决定显示大厅还是当前房间。RoomClient 与 Zustand store 在 App 层保持存在，房间的 WebSocket、MeshTransport、麦克风、DataChannel 和聊天记录都由它们持有。回大厅、返回房间、浏览器前进或后退只改变页面。大厅的房间卡片可打开已有连接。尝试访问别的房间时会提示先离开当前房间。
+App 按 URL 显示大厅、当前房间或设置。应用级设置的分类在 `/settings/:tab`。RoomClient 与 Zustand store 在 App 层保持存在，房间的 WebSocket、MeshTransport、麦克风、DataChannel 和聊天记录由此持有。Admission 表单与断开确认分开，取消保留输入和当前房间，确认后等待退出完成才提交目标房间。目标加入失败时可从 Toast 重新打开旧房间的 Admission。侧栏退出沿用同一个退出流程。
+
+大厅最多并行核对 5 条本地记录，通过 React Query 复用房间概要请求。404 标记为结束，其他请求失败标记为无法核对。进入大厅、标签页恢复、网络恢复及手动刷新可触发检查。当前房间使用 WebSocket 快照中的实时人数。
 
 Room 组件卸载时释放 PTT 和本机打字状态。主动离开、房间关闭、被踢和凭证失效按房间生命周期清理连接。浏览器 `pagehide` 释放本地设备。刷新和 BFCache 恢复可用标签页保存的房间 ID、成员凭证和原 45 秒宽限期重连，即使刷新前停留在大厅。
 
@@ -70,7 +78,13 @@ Room 组件卸载时释放 PTT 和本机打字状态。主动离开、房间关�
 
 RoomChat 只对首次收到的远端 `chat.message` 发出通知事件。消息 ID 在当前连接会话内去重，历史同步、ACK 和本机发送均不会发出该事件。事件由 MeshTransport 和 RoomClient 转给 App 层。消息声音与两种通知独立设置，默认开启声音和页面内通知，关闭系统通知，系统静默默认开启。
 
-当前房间可见时由聊天界面展示消息。停留在大厅时可显示最多三条自动消失的 Toast。页面隐藏时优先显示已启用且获准的系统通知，不支持或无法展示时可降级为 Toast。系统权限只在点击启用按钮时请求，被拒绝后可通过浏览器站点设置更改。点击通知可回到仍连着的房间。浏览器关闭后没有 Push Notification。
+当前房间可见时由聊天界面展示消息。离开房间页面时，聊天通知与普通应用通知共用 Toast 宿主，保持独立的消息内容和操作。Toast 支持按键去重、限量堆叠、暂停计时与手动关闭。页面隐藏时优先显示已获授权的系统通知。点击通知可回到仍连着的房间。
+
+## PWA 与本地诊断
+
+`vite-plugin-pwa@1.2.0` 在 Vite 客户端产物中生成 Workbox Service Worker。预缓存按版本收录同源 HTML、图标和构建资源。RNNoise 权重使用单独的按需缓存。导航回退排除 `/api/*` 和 `/ws/*`。浏览器首次打开应用后可离线访问已缓存外壳。更新由用户确认并在没有活跃房间时应用。只有发起确认的页面监听激活后重新加载。
+
+调试控制台开启后最多在页面内存保存 2000 条日志。API 记录方法、脱敏端点、HTTP 状态和耗时。房间、WebRTC、音频和通知记录结构化状态变化。日志详情使用字段和值白名单，捕获全局错误时仅记录类别。控制台支持筛选、暂停滚动、清空和 JSONL 复制。
 
 打字事件使用现有 `meshchat-chat` DataChannel，格式为 `{type: "chat.typing", roomId, isTyping}`。接收方从通道取得成员 ID，再由成员列表获取昵称。首次输入发送 `true`，持续输入最多每 1.2 秒刷新一次，停止 1.8 秒或发送、清空、失焦、卸载时发送 `false`。远端 3 秒未收到刷新便清除，成员断开时也立即清除。状态仅保留在当前连接内存，拥堵时可丢弃，不参与历史或 ACK。
 
@@ -96,4 +110,4 @@ RoomChat 只对首次收到的远端 `chat.message` 发出通知事件。消息 
 
 迁移保留原 `v1` 历史，后续 `v2` 删除旧会话对象类及其存储，不触及房间对象命名空间。已存在的房间加载时丢弃旧版授权，保留房名、密码验证值和其他房间设置，仍遵循空房清理规则。旧客户端需刷新后重新加入。 [Cloudflare 迁移文档](https://developers.cloudflare.com/durable-objects/reference/durable-object-class-migrations-legacy/)
 
-GitHub Actions 运行冻结安装、lint、Vitest、Playwright 和部署预检。`pnpm check` 校验 Worker 类型，并执行 TypeScript 检查、生产构建和 Wrangler Dry Run。发布时通过本地 Wrangler OAuth 执行 `pnpm run deploy`，该命令按需应用 Durable Object 迁移。
+GitHub Actions 运行冻结安装、lint、Vitest、部署预检、RNNoise 冒烟测试与虚拟麦克风 Playwright 测试。真实 TURN 独立为手动集成工作流，性能基准通过 `pnpm test:audio:benchmark` 手动运行。发布时使用 `pnpm run deploy` 构建和部署。此次功能没有新增 Durable Object 数据迁移。

@@ -50,16 +50,6 @@ jobs:
       - run: pnpm test
       - name: Check Worker types, build and validate deployment
         run: pnpm check
+      - run: pnpm test:audio
       - run: pnpm exec playwright install --with-deps chromium
-      - name: Run Playwright with a local TURN server
-        env:
-          PLAYWRIGHT_TURN_USERNAME: meshchat_test
-          PLAYWRIGHT_TURN_PASSWORD: test_fixture
-        run: |
-          GOBIN="$RUNNER_TEMP/meshchat-turn" go install github.com/pion/turn/v4/examples/turn-server/simple@v4.1.4
-          # Browsers can discard relay candidates that advertise a loopback address.
-          relay_ip=$(node -p 'Object.values(require("node:os").networkInterfaces()).flat().find(ip => ip.family === "IPv4" && !ip.internal).address')
-          "$RUNNER_TEMP/meshchat-turn/simple" -port 3479 -public-ip "$relay_ip" -users "$PLAYWRIGHT_TURN_USERNAME=$PLAYWRIGHT_TURN_PASSWORD" &
-          turn_pid=$!
-          trap 'kill "$turn_pid" 2>/dev/null || true' EXIT
-          PLAYWRIGHT_TURN_URL="turn:$relay_ip:3479" pnpm test:e2e
+      - run: pnpm test:e2e
