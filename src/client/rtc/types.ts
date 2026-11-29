@@ -5,6 +5,12 @@ export type Signal = {
 };
 
 export type AudioProcessingMode = 'standard' | 'enhanced';
+export type BitrateMode = 'adaptive' | 'manual';
+export const bitrateRange = { min: 8, max: 128, initial: 32 } as const;
+export function normalizeBitrate(value: unknown) {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(bitrateRange.min, Math.min(bitrateRange.max, Math.round(value))) : bitrateRange.initial;
+}
 export type NoiseGateMode = 'off' | 'auto' | 'manual';
 export type GateDiagnostics = { level: number; threshold: number; floor?: number; open: boolean; calibrating: boolean };
 export type AudioProcessingIssue = 'worklet-unsupported' | 'sample-rate' | 'wasm' | 'model' | 'worklet' |
@@ -44,8 +50,8 @@ export interface MeshSettings {
   inAppNotificationsEnabled: boolean;
   desktopNotificationsEnabled: boolean;
   silentDesktopNotifications: boolean;
-  bitrate: 'adaptive' | 'economy' | 'standard' | 'clear' | 'high' | 'custom';
-  customKbps: number;
+  bitrateMode: BitrateMode;
+  maxBitrateKbps: number;
   relayPolicy: 'direct' | 'ask' | 'auto';
   turnUrl: string;
   turnUsername: string;
@@ -56,7 +62,7 @@ export interface MeshSettings {
 export const defaultSettings: MeshSettings = {
   inputDevice: '', outputDevice: '', inputVolume: 1, outputVolume: 1,
   echoCancellation: true, noiseSuppression: true, autoGainControl: true,
-  pushToTalk: false, membershipSounds: true, bitrate: 'adaptive', customKbps: 32,
+  pushToTalk: false, membershipSounds: true, bitrateMode: 'adaptive', maxBitrateKbps: bitrateRange.initial,
   audioProcessingMode: 'standard',
   noiseGateMode: 'off', noiseGateThresholdDbfs: -48, debugMode: false,
   messageSoundEnabled: true, inAppNotificationsEnabled: true,
@@ -72,9 +78,11 @@ export interface ChatMessage {
   username: string;
   content: string;
   createdAt: number;
-  type: 'text' | 'image' | 'system';
+  type: 'text' | 'image' | 'rich' | 'system';
   image?: ImageAttachment;
-  imageTransfer?: { state: 'sending' | 'receiving' | 'failed' | 'unavailable'; progress?: number; issue?: ImageTransferIssue };
+  segments?: ChatSegment[];
+  imageTransfer?: ImageTransfer;
+  attachmentTransfers?: Record<string, ImageTransfer>;
   /** Known only by the original sender. */
   receivedBy: string[];
 }
@@ -90,6 +98,9 @@ export interface ImageAttachment {
 }
 
 export type ImageTransferIssue = 'closed' | 'timeout' | 'invalid' | 'busy';
+export type ImageTransfer = { state: 'sending' | 'receiving' | 'failed' | 'unavailable'; progress?: number; issue?: ImageTransferIssue };
+export type ImagePresentation = 'inline' | 'block';
+export type ChatSegment = { type: 'text'; text: string } | { type: 'image'; presentation: ImagePresentation; image: ImageAttachment };
 
 export interface PeerStats {
   quality: 'unknown' | 'good' | 'weak';

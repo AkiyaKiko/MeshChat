@@ -1,16 +1,33 @@
 import type { ImageAttachment } from './types'
 
 export const imageLimits = { original: 20_000_000, send: 2_000_000, side: 2560, quality: 0.82 } as const
+export const memeLimits = { original: 5_000_000, send: 128_000, side: 128, count: 40, storage: 4_000_000 } as const
 export const messageIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const extensions = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' } as const
 type Mime = ImageAttachment['mimeType']
 type Shape = { mimeType: Mime; width: number; height: number }
 export type PreparedImage = Omit<ImageAttachment, 'id' | 'digest'> & { blob: Blob }
+const hasTag = (bytes: Uint8Array, offset: number, text: string) =>
+  [...text].every((char, index) => bytes[offset + index] === char.charCodeAt(0))
+
+function checkAnimationSize(shape: Shape, frames: number) {
+  if (frames < 1 || frames > 1000 || frames * shape.width * shape.height > 128_000_000) {
+    throw new Error('图片像素过多，无法安全处理。')
+  }
+}
 
 export function safeImageName(name: string, mime: Mime) {
-  const clean = Array.from(name, char => char.charCodeAt(0) < 32 ? '_' : char).join('')
-  const stem = clean.replace(/\.[^.]*$/, '').replace(/[<>:"/\\|?*\u007f\u202a-\u202e\u2066-\u2069]/g, '_').trim().slice(0, 100)
+  const stem = safeImageLabel(name.replace(/\.[^./\\]*$/, ''))
   return (stem || 'image') + '.' + extensions[mime]
+}
+
+export function safeImageLabel(name: string) {
+  const leaf = name.split(/[/\\]/).pop() ?? ''
+  const clean = Array.from(leaf, char => {
+    const code = char.charCodeAt(0)
+    return code < 32 || (code >= 127 && code <= 159) ? '_' : char
+  }).join('')
+  return clean.replace(/[<>:"|?*\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '_').trim().slice(0, 100)
 }
 
 export function parseAttachment(value: unknown, id: string): ImageAttachment | undefined {
@@ -27,7 +44,7 @@ export function parseAttachment(value: unknown, id: string): ImageAttachment | u
 
 function imageHeader(bytes: Uint8Array): Shape | undefined {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  const tag = (offset: number, text: string) => [...text].every((char, i) => bytes[offset + i] === char.charCodeAt(0))
+  const tag = (offset: number, text: string) => hasTag(bytes, offset, text)
   if (bytes.length >= 24 && bytes[0] === 137 && tag(1, 'PNG\r\n\x1a\n') && view.getUint32(8) === 13 && tag(12, 'IHDR')) {
     return { mimeType: 'image/png', width: view.getUint32(16), height: view.getUint32(20) }
   }
@@ -81,28 +98,119 @@ async function openImage(blob: Blob) {
 }
 
 async function checkedHeader(blob: Blob, maxSide: number, maxPixels: number) {
-  const header = imageHeader(new Uint8Array(await blob.slice(0, 1024 * 1024).arrayBuffer()))
+  const bytes = new Uint8Array(await blob.slice(0, 1024 * 1024).arrayBuffer())
+  const header = imageHeader(bytes)
   if (!header || (blob.type && blob.type !== header.mimeType) || !header.width || !header.height) {
     throw new Error('请选择有效的 JPEG、PNG、WebP 或 GIF 图片。')
   }
   if (Math.max(header.width, header.height) > maxSide || header.width * header.height > maxPixels) {
     throw new Error('图片像素过多，无法安全处理。')
   }
+  if (header.mimeType === 'image/gif') await checkGifFrames(blob, header)
+  if (header.mimeType === 'image/png') await checkPngFrames(blob, bytes, header)
+  if (header.mimeType === 'image/webp' && hasTag(bytes, 12, 'VP8X') && (bytes[20] & 2)) await checkWebpFrames(blob, header)
   return header
 }
 
-export async function inspectImage(file: File): Promise<PreparedImage> {
-  if (file.size > imageLimits.original) throw new Error('原始图片不能超过 20 MB。')
-  const { mimeType } = await checkedHeader(file, 12000, 50_000_000)
+async function checkPngFrames(blob: Blob, prefix: Uint8Array<ArrayBuffer>, shape: Shape) {
+  let bytes = prefix, view = new DataView(prefix.buffer)
+  let declared = 0, frames = 0
+  for (let pos = 8; pos < blob.size;) {
+    if (pos + 12 > bytes.length && bytes.length < blob.size) {
+      bytes = new Uint8Array(await blob.arrayBuffer())
+      view = new DataView(bytes.buffer)
+    }
+    if (pos + 12 > bytes.length) break
+    const length = view.getUint32(pos)
+    if (hasTag(bytes, pos + 4, 'IDAT') && !declared) return
+    if (pos + length + 12 > blob.size || hasTag(bytes, pos + 4, 'IEND')) break
+    if (hasTag(bytes, pos + 4, 'acTL') && length === 8) {
+      declared = view.getUint32(pos + 8)
+      checkAnimationSize(shape, declared)
+    } else if (declared && hasTag(bytes, pos + 4, 'fcTL') && length === 26) {
+      if (pos + 28 > bytes.length) {
+        bytes = new Uint8Array(await blob.arrayBuffer())
+        view = new DataView(bytes.buffer)
+      }
+      const width = view.getUint32(pos + 12), height = view.getUint32(pos + 16)
+      const x = view.getUint32(pos + 20), y = view.getUint32(pos + 24)
+      checkAnimationSize(shape, ++frames)
+      if (!width || !height || x + width > shape.width || y + height > shape.height) {
+        throw new Error('图片像素过多，无法安全处理。')
+      }
+    }
+    pos += length + 12
+  }
+  if (declared && declared !== frames) throw new Error('请选择有效的 JPEG、PNG、WebP 或 GIF 图片。')
+}
+
+async function checkWebpFrames(blob: Blob, shape: Shape) {
+  const bytes = new Uint8Array(await blob.arrayBuffer())
+  const view = new DataView(bytes.buffer)
+  const u24 = (pos: number) => bytes[pos] + (bytes[pos + 1] << 8) + (bytes[pos + 2] << 16)
+  const end = Math.min(bytes.length, view.getUint32(4, true) + 8)
+  let frames = 0
+  for (let pos = 12; pos + 8 <= end;) {
+    const length = view.getUint32(pos + 4, true)
+    if (pos + 8 + length > end) break
+    if (hasTag(bytes, pos, 'ANMF') && length >= 16) {
+      checkAnimationSize(shape, ++frames)
+      if (u24(pos + 8) * 2 + 1 + u24(pos + 14) > shape.width || u24(pos + 11) * 2 + 1 + u24(pos + 17) > shape.height) {
+        throw new Error('图片像素过多，无法安全处理。')
+      }
+    }
+    pos += 8 + length + (length % 2)
+  }
+  checkAnimationSize(shape, frames)
+}
+
+async function checkGifFrames(blob: Blob, shape: Shape) {
+  const bytes = new Uint8Array(await blob.arrayBuffer())
+  const view = new DataView(bytes.buffer)
+  let pos = 13 + (bytes[10] & 0x80 ? 3 * (2 << (bytes[10] & 7)) : 0)
+  let frames = 0
+  while (pos < bytes.length) {
+    const marker = bytes[pos++]
+    if (marker === 0x3b && frames) return
+    if (marker === 0x2c && pos + 9 <= bytes.length) {
+      const x = view.getUint16(pos, true), y = view.getUint16(pos + 2, true)
+      const w = view.getUint16(pos + 4, true), h = view.getUint16(pos + 6, true)
+      const flags = bytes[pos + 8]
+      checkAnimationSize(shape, ++frames)
+      if (!w || !h || x + w > shape.width || y + h > shape.height) {
+        throw new Error('图片像素过多，无法安全处理。')
+      }
+      pos += 10 + (flags & 0x80 ? 3 * (2 << (flags & 7)) : 0)
+    } else if (marker === 0x21) pos++
+    else break
+    while (pos < bytes.length) {
+      const count = bytes[pos++]
+      if (!count) break
+      pos += count
+    }
+  }
+  throw new Error('请选择有效的 JPEG、PNG、WebP 或 GIF 图片。')
+}
+
+export async function inspectImage(file: Blob, name = (file as File).name ?? 'image', meme = false): Promise<PreparedImage> {
+  if (file.size > (meme ? memeLimits.original : imageLimits.original)) {
+    throw new Error(meme ? '原始 Meme 不能超过 5 MB。' : '原始图片不能超过 20 MB。')
+  }
+  const maxSide = meme ? 4096 : 12000, maxPixels = meme ? 16_000_000 : 50_000_000
+  const header = await checkedHeader(file, maxSide, maxPixels)
+  const { mimeType } = header
   const blob = file.type === mimeType ? file : file.slice(0, file.size, mimeType)
   const decoded = await openImage(blob)
   try {
-    return { blob, mimeType, fileName: safeImageName(file.name, mimeType), size: file.size, width: decoded.width, height: decoded.height }
+    if (!decoded.width || !decoded.height || Math.max(decoded.width, decoded.height) > maxSide || decoded.width * decoded.height > maxPixels) {
+      throw new Error('图片像素过多，无法安全处理。')
+    }
+    return { blob, mimeType, fileName: safeImageName(name, mimeType), size: file.size, width: decoded.width, height: decoded.height }
   } finally { decoded.release() }
 }
 
-export function needsCompression(image: PreparedImage) {
-  return image.size > imageLimits.send || Math.max(image.width, image.height) > imageLimits.side
+export function needsCompression(image: PreparedImage, limits: { send: number; side: number } = imageLimits) {
+  return image.size > limits.send || Math.max(image.width, image.height) > limits.side
 }
 
 function createCanvas(width: number, height: number) {
@@ -119,10 +227,11 @@ function createCanvas(width: number, height: number) {
   return { canvas, context: canvas.getContext('2d') }
 }
 
-export async function compressImage(source: PreparedImage, signal: AbortSignal): Promise<PreparedImage> {
+export async function compressImage(source: PreparedImage, signal: AbortSignal, meme = false): Promise<PreparedImage> {
+  const limits = meme ? memeLimits : imageLimits
   const decoded = await openImage(source.blob)
   try {
-    let scale = Math.min(1, imageLimits.side / Math.max(decoded.width, decoded.height))
+    let scale = Math.min(1, limits.side / Math.max(decoded.width, decoded.height))
     for (let pass = 0; pass < 5; pass++, scale *= 0.75) {
       signal.throwIfAborted()
       const width = Math.max(1, Math.round(decoded.width * scale)), height = Math.max(1, Math.round(decoded.height * scale))
@@ -136,8 +245,10 @@ export async function compressImage(source: PreparedImage, signal: AbortSignal):
             ? await canvas.convertToBlob({ type: 'image/webp', quality })
             : await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/webp', quality))
           signal.throwIfAborted()
-          if (blob && (blob.type === 'image/webp' || blob.type === 'image/png') && blob.size > 0 && blob.size <= imageLimits.send) {
+          if (blob && (blob.type === 'image/webp' || blob.type === 'image/png') && blob.size > 0 && blob.size <= limits.send) {
             const mimeType = blob.type
+            const shape = await checkedHeader(blob, limits.side, limits.side ** 2)
+            if (shape.width !== width || shape.height !== height) break
             return { blob, mimeType, fileName: safeImageName(source.fileName, mimeType), size: blob.size, width, height }
           }
           // Some browsers encode unsupported WebP requests as PNG. Resize instead of repeating quality.
@@ -145,7 +256,7 @@ export async function compressImage(source: PreparedImage, signal: AbortSignal):
         }
       } finally { canvas.width = canvas.height = 1 }
     }
-    throw new Error('无法将图片压缩到 2 MB 以内。')
+    throw new Error(meme ? '无法将 Meme 压缩到 128 KB 以内。' : '无法将图片压缩到 2 MB 以内。')
   } finally { decoded.release() }
 }
 
@@ -155,11 +266,11 @@ export async function imageDigest(blob: Blob) {
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
-export async function validateReceivedImage(blob: Blob, image: ImageAttachment) {
+export async function validateReceivedImage(blob: Blob, image: ImageAttachment, verifyDigest = true) {
   if (blob.size !== image.size || blob.type !== image.mimeType) return false
   try {
     const header = await checkedHeader(blob, imageLimits.side, imageLimits.side ** 2)
-    if (header.mimeType !== image.mimeType || await imageDigest(blob) !== image.digest) return false
+    if (header.mimeType !== image.mimeType || (verifyDigest && await imageDigest(blob) !== image.digest)) return false
     const decoded = await openImage(blob)
     try { return decoded.width === image.width && decoded.height === image.height }
     finally { decoded.release() }

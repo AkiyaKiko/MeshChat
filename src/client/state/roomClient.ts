@@ -1,6 +1,6 @@
 import type { QueryClient } from '@tanstack/react-query'
 import { createStore, type StoreApi } from 'zustand/vanilla'
-import { z } from 'zod'
+import * as z from 'zod/mini'
 import { logger } from './debug'
 import { MeshTransport } from '../rtc'
 import { emptySnapshot, type ChatMessage, type MeshSettings, type MeshSnapshot } from '../rtc/types'
@@ -62,7 +62,7 @@ function messageOf(cause: unknown) {
   if (cause instanceof DOMException && cause.name === 'NotAllowedError') return '麦克风权限未开启，可以继续文字聊天。'
   if (cause instanceof DOMException && cause.name === 'NotFoundError') return '未找到可用的麦克风，可以继续文字聊天。'
   if (cause instanceof TypeError) return '连接失败，请检查网络后重试。'
-  if (cause instanceof z.ZodError) return '服务返回了无法识别的数据，请刷新后重试。'
+  if (cause instanceof z.core.$ZodError) return '服务返回了无法识别的数据，请刷新后重试。'
   return cause instanceof Error ? cause.message : '操作失败，请重试。'
 }
 

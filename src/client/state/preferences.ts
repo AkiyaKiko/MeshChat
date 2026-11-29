@@ -1,5 +1,5 @@
-import { z } from 'zod'
-import { defaultSettings, type MeshSettings } from '../rtc/types'
+import * as z from 'zod/mini'
+import { defaultSettings, normalizeBitrate, type MeshSettings } from '../rtc/types'
 import { membershipSchema, type Membership } from './protocol'
 
 const membershipKey = (roomId: string) => 'meshchat.member.' + roomId
@@ -38,25 +38,42 @@ export function saveMembership(roomId: string, membership: Membership | null) {
   } catch { /* The in-memory credential still works. */ }
 }
 
-const persistedSettings = z.object({
+const volume = z.number().check(z.minimum(0), z.maximum(2))
+const persistedSettings = z.partial(z.object({
   inputDevice: z.string(), outputDevice: z.string(),
-  inputVolume: z.number().min(0).max(2), outputVolume: z.number().min(0).max(2),
+  inputVolume: volume, outputVolume: volume,
   echoCancellation: z.boolean(), noiseSuppression: z.boolean(), autoGainControl: z.boolean(),
   pushToTalk: z.boolean(), membershipSounds: z.boolean(), shareHistory: z.boolean(),
-  audioProcessingMode: z.enum(['standard', 'enhanced']).catch('standard'),
-  noiseGateMode: z.enum(['off', 'auto', 'manual']).catch('off'),
-  noiseGateThresholdDbfs: z.number().int().min(-60).max(-25).catch(-48),
-  debugMode: z.boolean().catch(false),
+  audioProcessingMode: z.catch(z.enum(['standard', 'enhanced']), 'standard'),
+  noiseGateMode: z.catch(z.enum(['off', 'auto', 'manual']), 'off'),
+  noiseGateThresholdDbfs: z.catch(z.int().check(z.minimum(-60), z.maximum(-25)), -48),
+  debugMode: z.catch(z.boolean(), false),
   messageSoundEnabled: z.boolean(), inAppNotificationsEnabled: z.boolean(),
   desktopNotificationsEnabled: z.boolean(), silentDesktopNotifications: z.boolean(),
-  bitrate: z.enum(['adaptive', 'economy', 'standard', 'clear', 'high', 'custom']),
-  customKbps: z.number().min(16).max(64), relayPolicy: z.enum(['direct', 'ask', 'auto']),
-}).partial()
+  bitrateMode: z.catch(z.enum(['adaptive', 'manual']), 'adaptive'),
+  maxBitrateKbps: z.transform(normalizeBitrate),
+  relayPolicy: z.enum(['direct', 'ask', 'auto']),
+}))
+
+const legacyRates = { economy: 16, standard: 24, clear: 32, high: 48 } as const
+const hasOwn = (value: object, key: string) => Object.prototype.hasOwnProperty.call(value, key)
 
 export function readSettings(): MeshSettings {
   try {
-    const options = persistedSettings.parse(JSON.parse(localStorage.getItem(settingsKey) ?? '{}'))
-    return { ...defaultSettings, ...options }
+    const raw = JSON.parse(localStorage.getItem(settingsKey) ?? '{}')
+    const options = persistedSettings.parse(raw)
+    const settings = { ...defaultSettings, ...options }
+    if (hasOwn(raw, 'bitrate') || hasOwn(raw, 'customKbps')) {
+      if (!hasOwn(raw, 'bitrateMode')) {
+        const mode = raw.bitrate
+        if (mode === 'custom' || (typeof mode === 'string' && hasOwn(legacyRates, mode))) {
+          settings.bitrateMode = 'manual'
+          settings.maxBitrateKbps = mode === 'custom' ? normalizeBitrate(raw.customKbps) : legacyRates[mode as keyof typeof legacyRates]
+        }
+      }
+      saveSettings(settings)
+    }
+    return settings
   } catch {
     return { ...defaultSettings }
   }

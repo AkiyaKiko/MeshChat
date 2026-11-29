@@ -1,24 +1,24 @@
-import { z } from 'zod'
+import * as z from 'zod/mini'
 import type { Language } from '../i18n'
 import { logger } from './debug'
 
 export const membershipSchema = z.object({
-  memberToken: z.string().regex(/^[a-f0-9]{64}$/),
-  expiresAt: z.number().positive(),
+  memberToken: z.string().check(z.regex(/^[a-f0-9]{64}$/)),
+  expiresAt: z.number().check(z.positive()),
 })
 export type Membership = z.infer<typeof membershipSchema>
 
-const roomSchema = z.object({
+const roomSchema = z.pipe(z.object({
   id: z.string(),
   name: z.string(),
   ownerId: z.string(),
-  maxParticipants: z.number().int().min(1).max(20),
-  participantCount: z.number().int().min(0).max(20),
+  maxParticipants: z.int().check(z.minimum(1), z.maximum(20)),
+  participantCount: z.int().check(z.minimum(0), z.maximum(20)),
   hasPassword: z.boolean(),
   locked: z.boolean(),
-}).transform(({ maxParticipants, participantCount, ...room }) => ({
+}), z.transform(({ maxParticipants, participantCount, ...room }) => ({
   ...room, maxMembers: maxParticipants, memberCount: participantCount,
-}))
+})))
 export type RoomInfo = z.output<typeof roomSchema>
 
 const memberSchema = z.object({
@@ -26,30 +26,30 @@ const memberSchema = z.object({
   participantId: z.string(),
   username: z.string(),
   muted: z.boolean(),
-  connectionId: z.string().optional(),
+  connectionId: z.optional(z.string()),
 })
 export type Member = z.output<typeof memberSchema>
 
 export const roomResponse = z.object({ room: roomSchema })
 export const reconnectSchema = z.object({
-  room: roomSchema, self: memberSchema, ticket: z.string().min(1), expiresAt: membershipSchema.shape.expiresAt,
+  room: roomSchema, self: memberSchema, ticket: z.string().check(z.minLength(1)), expiresAt: membershipSchema.shape.expiresAt,
 })
-export const admissionSchema = reconnectSchema.extend({ memberToken: membershipSchema.shape.memberToken })
+export const admissionSchema = z.extend(reconnectSchema, { memberToken: membershipSchema.shape.memberToken })
 export type Admission = z.output<typeof admissionSchema>
 
 export const socketMessage = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('room.snapshot'), room: roomSchema,
-    selfId: z.string(), participants: z.array(memberSchema).max(20),
+    selfId: z.string(), participants: z.array(memberSchema).check(z.maxLength(20)),
   }),
   z.object({
     type: z.literal('signal'), from: z.string(),
-    description: z.object({ type: z.enum(['offer', 'answer', 'pranswer', 'rollback']), sdp: z.string().optional() }).optional(),
-    candidate: z.object({
-      candidate: z.string().optional(), sdpMLineIndex: z.number().nullish(),
-      sdpMid: z.string().nullish(), usernameFragment: z.string().nullish(),
-    }).nullish(),
-    relay: z.enum(['request', 'accept', 'decline']).optional(),
+    description: z.optional(z.object({ type: z.enum(['offer', 'answer', 'pranswer', 'rollback']), sdp: z.optional(z.string()) })),
+    candidate: z.nullish(z.object({
+      candidate: z.optional(z.string()), sdpMLineIndex: z.nullish(z.number()),
+      sdpMid: z.nullish(z.string()), usernameFragment: z.nullish(z.string()),
+    })),
+    relay: z.optional(z.enum(['request', 'accept', 'decline'])),
   }),
   z.object({ type: z.literal('error'), message: z.string() }),
   z.object({ type: z.literal('room.closed') }),

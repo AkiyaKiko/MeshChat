@@ -77,6 +77,13 @@ describe('room client', () => {
     expect(client.store.getState().status).toBe('connected')
   }
 
+  it('rejects malformed admission responses and reports a readable validation error', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ ...reconnect('ticket-one'), memberToken: 'invalid-token' }))
+    await expect(client.joinRoom({ roomId: room.id, username: member.username })).rejects.toBeDefined()
+    expect(client.store.getState()).toMatchObject({ room: null, mesh: null, status: 'idle',
+      error: '服务返回了无法识别的数据，请刷新后重试。' })
+  })
+
   it('renews one-time websocket tickets after disconnect without retaining the password', async () => {
     await enter()
     const first = FakeSocket.latest

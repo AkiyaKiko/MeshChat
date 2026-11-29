@@ -2,6 +2,7 @@ import { AudioLines, DoorOpen, LayoutGrid, LogOut, Mic, MicOff, Settings2, Users
 import type { MeshChat } from '../state/useMeshChat'
 import { useI18n } from '../i18n'
 import { roomStatusText } from './connectionLabels'
+import { IconAction } from './ui/IconAction'
 
 export function WorkspaceSidebar({ app, view, lobby, room, settings, leave }: {
   app: MeshChat; view: 'lobby' | 'room' | 'settings'; lobby(): void; room(): void; settings(): void; leave(): void;
@@ -27,16 +28,16 @@ export function WorkspaceSidebar({ app, view, lobby, room, settings, leave }: {
         <span>{app.media.muted ? <MicOff size={14} /> : <Mic size={14} />}{t(app.media.muted ? '已静音' : '麦克风已开')}</span>
       </div>
       <div className="active-room-actions">
-        <button className="text-action" onClick={room} title={t('返回当前房间')} aria-label={t('返回当前房间')}><DoorOpen size={16} />{t('返回当前房间')}</button>
-        <button className="active-room-toggle" disabled={!app.mesh} title={microphone} aria-label={microphone}
+        <IconAction className="active-room-toggle" onClick={room} label={t('返回当前房间')}><DoorOpen size={17} /></IconAction>
+        <IconAction className="active-room-toggle" disabled={!app.mesh} label={microphone}
           aria-pressed={app.media.muted} onClick={() => void app.setMuted(!app.media.muted).catch(() => {})}>
           {app.media.muted ? <MicOff size={17} /> : <Mic size={17} />}
-        </button>
-        <button className="active-room-toggle" disabled={!app.mesh} title={speakers} aria-label={speakers}
+        </IconAction>
+        <IconAction className="active-room-toggle" disabled={!app.mesh} label={speakers}
           aria-pressed={app.media.deafened} onClick={() => app.mesh?.setDeafened(!app.media.deafened)}>
           {app.media.deafened ? <VolumeX size={17} /> : <Volume2 size={17} />}
-        </button>
-        <button className="active-room-leave" onClick={leave} disabled={app.busy} title={t('退出当前房间')} aria-label={t('退出当前房间')}><LogOut size={17} /></button>
+        </IconAction>
+        <IconAction className="active-room-leave" onClick={leave} disabled={app.busy} label={t('退出当前房间')}><LogOut size={17} /></IconAction>
       </div>
     </section>}
   </aside>

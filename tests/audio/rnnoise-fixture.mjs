@@ -12,7 +12,7 @@ const bundle = names.find(name => /^rnnoise\.worklet-.+\.js$/.test(name) &&
 const blob = names.find(name => /^rnnoise-.+\.bin$/.test(name));
 assert.ok(bundle && blob, "Build production assets before running the RNNoise tests");
 const worklet = readFileSync(new URL(bundle, assets), "utf8");
-assert.doesNotMatch(worklet, /\bfetch\s*\(|onnxruntime|deepfilternet3|https?:\/\//i);
+assert.doesNotMatch(worklet, /\bfetch\s*\(|node:fs|__vite-browser-external|onnxruntime|deepfilternet3|https?:\/\//i);
 const weights = Uint8Array.from(readFileSync(new URL(blob, assets))).buffer;
 assert.equal(weights.byteLength, 3_544_320);
 let Processor;

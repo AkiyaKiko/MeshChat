@@ -4,6 +4,9 @@ import { fileTransferLimits } from '../../src/client/rtc/fileTransfer'
 import { imageDigest, inspectImage, parseAttachment, type PreparedImage } from '../../src/client/rtc/imageFiles'
 import { bitrateLimit, limitBitrate } from '../../src/client/rtc/diagnostics'
 import { defaultSettings, type PeerStats } from '../../src/client/rtc/types'
+import { attachments, parseRichSegments, type ComposerSegment } from '../../src/client/rtc/chatSegments'
+import { emojiKey, memeCapacity, orderRecent, type RecentEmoji } from '../../src/client/state/customEmojis'
+import { readSettings } from '../../src/client/state/preferences'
 
 class TestChannel {
   peer?: TestChannel
@@ -66,6 +69,8 @@ function image(size = 24): PreparedImage {
   bytes.set(png)
   return { blob: new Blob([bytes], { type: 'image/png' }), fileName: 'sample.png', mimeType: 'image/png', width: 1, height: 1, size }
 }
+const text = (text: string): ComposerSegment => ({ type: 'text', text })
+const picture = (size = 24, presentation: 'inline' | 'block' = 'block'): ComposerSegment => ({ type: 'image', presentation, image: image(size) })
 
 describe('room attachments over separate channels', () => {
   const rooms: RoomChat[] = []
@@ -165,6 +170,94 @@ describe('room attachments over separate channels', () => {
     expect(b.imageBlob(b.list[0].id)).toBeUndefined()
   })
 
+  it('sends an ordered mixed message with independent attachments and acknowledges it only after the last image', async () => {
+    const notify = vi.fn()
+    const a = room('a'), b = room('b', notify)
+    const { chats, files } = connect(a, 'room:a', b, 'room:b')
+    let chunks = 0
+    files[0].mutate = () => { if (++chunks === 2) files[0].hold = true }
+    await a.sendRich([text('before 🙂'), picture(24, 'inline'), text('between'), picture(25), text('after')], 'Alice')
+    await vi.waitFor(() => expect(files[0].held).toHaveLength(1))
+    const entry = b.list[0]
+    const [meme, photo] = attachments(entry)
+    expect(new Set([entry.id, meme.id, photo.id]).size).toBe(3)
+    expect(entry.segments?.map(part => part.type === 'text' ? part.text : part.presentation))
+      .toEqual(['before 🙂', 'inline', 'between', 'block', 'after'])
+    expect(b.imageBlob(meme.id)?.size).toBe(24)
+    expect(b.imageBlob(photo.id)).toBeUndefined()
+    expect(control(chats[1], 'chat.ack')).toHaveLength(0)
+    expect(notify).not.toHaveBeenCalled()
+    const wire = JSON.parse(control(chats[0], 'chat.message')[0] as string)
+    expect(wire.message.content).toBeUndefined()
+    expect(wire.message.segments[1].image.blob).toBeUndefined()
+    files[0].drain()
+    await vi.waitFor(() => expect(a.list[0].receivedBy).toEqual(['room:b']))
+    expect(notify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: entry.id, content: 'before 🙂betweenafter' }))
+    expect(b.imageBlob(photo.id)?.size).toBe(25)
+  })
+
+  it('retains text and valid images when one attachment fails, without a whole-message ACK', async () => {
+    const a = room('a'), b = room('b')
+    const { chats, files } = connect(a, 'room:a', b, 'room:b')
+    let chunks = 0
+    files[0].mutate = data => { if (++chunks === 1) new Uint8Array(data)[data.byteLength - 1] ^= 1 }
+    await a.sendRich([picture(), text('keep me'), picture(25)], 'Alice')
+    await vi.waitFor(() => {
+      const entry = b.list[0]
+      const [bad, good] = attachments(entry)
+      expect(entry.content).toBe('keep me')
+      expect(entry.attachmentTransfers?.[bad.id]).toMatchObject({ state: 'failed', issue: 'invalid' })
+      expect(b.imageBlob(bad.id)).toBeUndefined()
+      expect(b.imageBlob(good.id)?.size).toBe(25)
+    })
+    expect(control(chats[1], 'chat.ack')).toHaveLength(0)
+    expect(a.list[0].receivedBy).toEqual([])
+  })
+
+  it('keeps live attachment offers when history is requested before the file channel opens', async () => {
+    const a = room('a'), b = room('b')
+    const { chats, files } = connect(a, 'room:a', b, 'room:b')
+    files[1].readyState = 'connecting'
+    await a.sendRich([text('live'), picture()], 'Alice')
+    chats[0].onmessage?.({ data: JSON.stringify({ type: 'chat.history.request', roomId: 'room', requesterId: 'room:b', limit: 10 }) })
+    a.shareHistory = false
+    files[1].readyState = 'open'
+    files[1].onopen?.()
+    await vi.waitFor(() => expect(a.list[0].receivedBy).toEqual(['room:b']))
+    expect(b.imageBlob(attachments(b.list[0])[0].id)?.size).toBe(24)
+  })
+
+  it('shares rich and legacy history while budgeting each attachment and skipping notifications', async () => {
+    const notify = vi.fn()
+    const a = room('a'), b = room('b', notify)
+    a.send('legacy text', 'Alice')
+    await a.sendImage(image(24), 'Alice')
+    await a.sendRich([picture(1_100_000), text('mixed history'), picture(1_100_000)], 'Alice')
+    const { chats } = connect(a, 'room:a', b, 'room:b', 16_384)
+    await vi.waitFor(() => {
+      expect(b.list.map(entry => entry.type).sort()).toEqual(['image', 'rich', 'text'])
+      const rich = b.list.find(entry => entry.type === 'rich')!
+      const [first, second] = attachments(rich)
+      expect(b.imageBlob(first.id)?.size).toBe(1_100_000)
+      expect(rich.attachmentTransfers?.[second.id]?.state).toBe('unavailable')
+      expect(b.imageBlob(b.list.find(entry => entry.type === 'image')!.id)?.size).toBe(24)
+    })
+    expect(control(chats[1], 'chat.ack')).toHaveLength(0)
+    expect(notify).not.toHaveBeenCalled()
+  })
+
+  it('rejects duplicate attachment IDs and invalid mixed messages before publishing', async () => {
+    const a = room('a')
+    const id = crypto.randomUUID()
+    const item = { type: 'image', presentation: 'inline', image: { id, ...image(), digest: 'a'.repeat(64) } }
+    expect(parseRichSegments([item, item], crypto.randomUUID())).toBeUndefined()
+    expect(parseRichSegments([item], id)).toBeUndefined()
+    await expect(a.sendRich([picture(2_000_000), picture(2_000_000), picture()], 'Alice')).rejects.toThrow('4 MB')
+    await expect(a.sendRich([text('a'.repeat(2001)), picture()], 'Alice')).rejects.toThrow('2000')
+    await expect(a.sendRich(Array.from({ length: 5 }, () => picture()), 'Alice')).rejects.toThrow('4 张')
+    expect(a.list).toEqual([])
+  })
+
   it('surfaces channel closure and timeout without retaining partial bytes', async () => {
     vi.useFakeTimers()
     const a = room('a'), b = room('b'), c = room('c')
@@ -197,9 +290,9 @@ describe('room attachments over separate channels', () => {
 const stats: PeerStats = { quality: 'good', route: 'IPv4 Direct', iceState: 'connected', connectionState: 'connected', speaking: false, chatReady: true }
 
 describe('per-sender Opus caps', () => {
-  it.each([['economy', 16], ['standard', 24], ['clear', 32], ['high', 48], ['custom', 16], ['custom', 32], ['custom', 64]] as const)(
-    'sets %s to %i Kbps in bit/s', (bitrate, expected) => {
-      expect(bitrateLimit({ ...defaultSettings, bitrate, customKbps: expected }, stats)).toBe(expected * 1000)
+  it.each([8, 16, 32, 48, 64, 96, 128])(
+    'sets the manual cap to %i Kbps in bit/s', maxBitrateKbps => {
+      expect(bitrateLimit({ ...defaultSettings, bitrateMode: 'manual', maxBitrateKbps }, stats)).toBe(maxBitrateKbps * 1000)
     },
   )
 
@@ -208,6 +301,10 @@ describe('per-sender Opus caps', () => {
     expect(bitrateLimit(defaultSettings, { ...stats, rttMs: 200 })).toBe(24000)
     expect(bitrateLimit(defaultSettings, { ...stats, lossPercent: 8 })).toBe(16000)
     expect(bitrateLimit(defaultSettings, { ...stats, outgoingKbps: 36 })).toBe(23400)
+    expect(bitrateLimit({ ...defaultSettings, maxBitrateKbps: 128 }, { ...stats, rttMs: 800 })).toBe(8000)
+    expect(bitrateLimit({ ...defaultSettings, maxBitrateKbps: 96 }, { ...stats, outgoingKbps: 200 })).toBe(96000)
+    expect(bitrateLimit({ ...defaultSettings, maxBitrateKbps: 128 }, stats)).toBe(32000)
+    expect(bitrateLimit({ ...defaultSettings, maxBitrateKbps: 128 }, { ...stats, rttMs: NaN, lossPercent: 0 })).toBe(32000)
   })
 
   it('pairs calls serially per sender while preserving unrelated encoding parameters', async () => {
@@ -231,7 +328,37 @@ describe('per-sender Opus caps', () => {
         pending = false
       },
     } as unknown as RTCRtpSender
-    await Promise.all([16, 32, 64].map(customKbps => limitBitrate(sender, { ...defaultSettings, bitrate: 'custom', customKbps }, stats)))
+    await Promise.all([16, 32, 64].map(maxBitrateKbps => limitBitrate(sender, { ...defaultSettings, bitrateMode: 'manual', maxBitrateKbps }, stats)))
     expect(caps).toEqual([16000, 32000, 64000])
+  })
+})
+
+describe('local emoji and bitrate preferences', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('ranks Unicode and custom memes together by use count and timestamp and enforces both storage limits', () => {
+    const records: RecentEmoji[] = [
+      { type: 'unicode', emoji: '🐱', usageCount: 1, lastUsedAt: 3 },
+      { type: 'custom', customEmojiId: 'meme', usageCount: 2, lastUsedAt: 1 },
+      { type: 'unicode', emoji: '🔥', usageCount: 2, lastUsedAt: 2 },
+    ]
+    expect(orderRecent(records).map(emojiKey)).toEqual(['u:🔥', 'c:meme', 'u:🐱'])
+    expect(memeCapacity(Array.from({ length: 40 }, () => ({ size: 1 })))).toMatch('40')
+    expect(memeCapacity(Array.from({ length: 32 }, () => ({ size: 125_000 })))).toMatch('4 MB')
+    expect(memeCapacity([{ size: 128_000 }], 128_000)).toBeUndefined()
+  })
+
+  it.each([
+    ['adaptive', 999, 'adaptive', 32], ['economy', 0, 'manual', 16], ['standard', 0, 'manual', 24],
+    ['clear', 0, 'manual', 32], ['high', 0, 'manual', 48], ['custom', 999, 'manual', 128], ['custom', 1, 'manual', 8],
+  ] as const)('migrates %s while retaining unrelated options', (bitrate, customKbps, mode, cap) => {
+    const setItem = vi.fn()
+    vi.stubGlobal('localStorage', { getItem: () => JSON.stringify({ bitrate, customKbps, inputVolume: 1.5, turnPassword: 'old-secret' }), setItem })
+    expect(readSettings()).toMatchObject({ bitrateMode: mode, maxBitrateKbps: cap, inputVolume: 1.5, turnPassword: '' })
+    const written = JSON.parse(setItem.mock.calls[0][1])
+    expect(written).toMatchObject({ bitrateMode: mode, maxBitrateKbps: cap, inputVolume: 1.5 })
+    expect(written).not.toHaveProperty('bitrate')
+    expect(written).not.toHaveProperty('customKbps')
+    expect(written).not.toHaveProperty('turnPassword')
   })
 })

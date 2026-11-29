@@ -2,7 +2,7 @@ import { useI18n } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { AudioLines, Bell, Bug, Network, ShieldCheck } from "lucide-react";
 import type { MeshChat } from "../state/useMeshChat";
-import type { AudioProcessingMode, MeshSettings } from "../rtc/types";
+import { bitrateRange, type AudioProcessingMode, type BitrateMode, type MeshSettings } from "../rtc/types";
 import { customTurnServer } from "../rtc/turn";
 import { desktopPermission, requestDesktopPermission } from "../state/notifications";
 import type { SettingsTab } from "../state/navigation";
@@ -87,9 +87,9 @@ export function Settings({ app, tab, onTab }: { app: MeshChat; tab: SettingsTab;
     return () => { mounted.current = false; navigator.mediaDevices?.removeEventListener("devicechange", refreshDevices); };
   }, [refreshDevices]);
   const edit = <K extends keyof MeshSettings>(key: K, value: MeshSettings[K]) => setDraft(s => ({ ...s, [key]: value }));
-  function changeBitrate(bitrate: MeshSettings["bitrate"], customKbps: number) {
-    setDraft(current => ({ ...current, bitrate, customKbps }));
-    void app.updateSettings({ ...app.settings, bitrate, customKbps }).catch(() => {});
+  function changeBitrate(bitrateMode: BitrateMode, maxBitrateKbps: number) {
+    setDraft(current => ({ ...current, bitrateMode, maxBitrateKbps }));
+    void app.updateSettings({ ...app.settings, bitrateMode, maxBitrateKbps }).catch(() => {});
   }
   async function changeAudioMode(audioProcessingMode: AudioProcessingMode) {
     edit("audioProcessingMode", audioProcessingMode);
@@ -127,14 +127,14 @@ export function Settings({ app, tab, onTab }: { app: MeshChat; tab: SettingsTab;
           return <Toggle key={key} label={enhancedNS ? t("原生降噪（由 RNNoise 代替）") : label}
             checked={!enhancedNS && draft[key]} disabled={enhancedNS} change={value => edit(key, value)} />;
         })}</div>
-        <label>{t("语音码率")}<select aria-label={t("语音码率")} value={draft.bitrate} onChange={e => changeBitrate(e.target.value as MeshSettings["bitrate"], draft.customKbps)}>{Object.entries({adaptive:t("自适应"),economy:t("经济 · 16 Kbps"),standard:t("标准 · 24 Kbps"),clear:t("清晰 · 32 Kbps"),high:t("高质量 · 48 Kbps"),custom:t("自定义")}).map(([k,v]) => <option key={k} value={k}>{v}</option>)}</select></label>
-        {draft.bitrate === "custom" && <>
-          <label className="range-row"><span>{t("自定义音频码率上限")}<small>{t("当前上限：{count} Kbps", { count: draft.customKbps })}</small></span>
-            <input type="range" min={16} max={64} step={1} value={draft.customKbps} aria-label={t("自定义音频码率上限")}
-              onChange={e => changeBitrate("custom", e.currentTarget.valueAsNumber)} />
-          </label>
-          <p className="form-note">{t("上限按成员限制 Opus 音频发送。实际码率取决于网络和浏览器编码器，可能更低。")}</p>
-        </>}
+        <label>{t("语音码率")}<select value={draft.bitrateMode} onChange={e => changeBitrate(e.target.value as BitrateMode, draft.maxBitrateKbps)}>
+          <option value="adaptive">{t("自适应")}</option><option value="manual">{t("手动")}</option>
+        </select></label>
+        <label className="range-row"><span>{t("最大音频码率上限")}<small>{t("当前上限：{count} Kbps", { count: draft.maxBitrateKbps })}</small></span>
+          <input type="range" min={bitrateRange.min} max={bitrateRange.max} step={1} value={draft.maxBitrateKbps} aria-label={t("最大音频码率上限")}
+            onChange={e => changeBitrate(draft.bitrateMode, e.currentTarget.valueAsNumber)} />
+        </label>
+        <p className="form-note">{t("上限按成员限制 Opus 音频发送。实际码率取决于网络和浏览器编码器，可能更低。")} {t("自适应会按网络状况降低码率。提高上限可能增加多人房间的总上行带宽。")}</p>
       </>}
       {tab === "network" && <>
         <label>{t("直连失败时")}<select value={draft.relayPolicy} onChange={e => edit("relayPolicy",e.target.value as MeshSettings["relayPolicy"])}>{Object.entries(policyName).map(([id,name]) => <option key={id} value={id}>{t(name)}</option>)}</select></label>

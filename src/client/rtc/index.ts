@@ -2,6 +2,7 @@ import { RoomAudio } from './audio';
 import { RoomChat } from './chat';
 import { FILE_CHANNEL } from './fileTransfer';
 import type { PreparedImage } from './imageFiles';
+import type { ComposerSegment } from './chatSegments';
 import { assessQuality, connectionRoute, initialStats, isConnected, limitBitrate, sampleStats } from './diagnostics';
 import type { PreviousSample, QualityHistory } from './diagnostics';
 import { customTurnServer } from './turn';
@@ -132,6 +133,7 @@ export class MeshTransport {
   setPeerVolume(id: string, value: number) { this.audio.setPeerVolume(id, value); }
   sendChat(text: string) { this.chat.send(text, this.username); }
   sendImage(image: PreparedImage, signal?: AbortSignal) { return this.chat.sendImage(image, this.username, signal); }
+  sendRich(parts: readonly ComposerSegment[], signal?: AbortSignal) { return this.chat.sendRich(parts, this.username, signal); }
   imageBlob(id: string) { return this.chat.imageBlob(id); }
   startMicrophone(): Promise<void> {
     if (this.audio.ready || this.closed) return Promise.resolve();
@@ -155,7 +157,7 @@ export class MeshTransport {
       old.turnUsername !== settings.turnUsername || old.turnPassword !== settings.turnPassword;
     this.settings = settings;
     this.chat.shareHistory = settings.shareHistory;
-    const bitrateChanged = old.bitrate !== settings.bitrate || old.customKbps !== settings.customKbps;
+    const bitrateChanged = old.bitrateMode !== settings.bitrateMode || old.maxBitrateKbps !== settings.maxBitrateKbps;
     const bitrateUpdate = bitrateChanged ? Promise.all([...this.peers.values()].map(peer => this.applyBitrate(peer))) : undefined;
     if (relayChanged || old.relayPolicy !== settings.relayPolicy) {
       for (const p of [...this.peers.values()]) {

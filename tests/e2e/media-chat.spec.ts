@@ -20,7 +20,7 @@ async function join(browser: Browser, url: string, name: string) {
   return page;
 }
 
-async function choose(page: Page, name: string, mime: string, options: { width?: number; pad?: number } = {}) {
+async function choose(page: Page, name: string, mime: string, options: { width?: number; pad?: number; meme?: boolean } = {}) {
   await page.evaluate(async ({ name, mime, options }) => {
     const canvas = document.createElement("canvas");
     canvas.width = options.width ?? 80;
@@ -33,7 +33,8 @@ async function choose(page: Page, name: string, mime: string, options: { width?:
     else if (mime === "image/gif") blob = new Blob([Uint8Array.from([71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 128, 0, 0,
       255, 0, 0, 0, 0, 0, 33, 249, 4, 0, 0, 0, 0, 0, 44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 68, 1, 0, 59])], { type: mime });
     else blob = await new Promise(resolve => canvas.toBlob(value => resolve(value!), mime, .85));
-    const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const label = options.meme ? "添加自定义 Emoji" : "选择图片";
+    const input = document.querySelector<HTMLInputElement>(`input[type="file"][aria-label="${label}"]`)!;
     const data = new DataTransfer();
     const padding = Math.max(0, (options.pad ?? 0) - blob.size);
     data.items.add(new File([blob, new Uint8Array(padding)], name, { type: mime }));
@@ -42,26 +43,56 @@ async function choose(page: Page, name: string, mime: string, options: { width?:
   }, { name, mime, options });
 }
 
-test("emoji categories, search, keyboard, selection and P2P history work with Unicode text", async ({ page: alice, browser }) => {
+async function paste(page: Page, names: string[], text = "") {
+  await page.getByRole("textbox", { name: "聊天消息" }).evaluate(async (input, { names, text }) => {
+    const data = new DataTransfer();
+    if (text) data.setData("text/plain", text);
+    for (const [index, name] of names.entries()) {
+      const canvas = document.createElement("canvas");
+      canvas.width = 50 + index;
+      canvas.height = 45;
+      canvas.getContext("2d")!.fillRect(1, 1, 15, 10);
+      const blob = await new Promise<Blob>(resolve => canvas.toBlob(value => resolve(value!), "image/png"));
+      data.items.add(new File([blob], name, { type: "image/png" }));
+    }
+    input.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  }, { names, text });
+}
+
+test("emoji tabs, flat grid, multilingual search, keyboard, selection and P2P Unicode history", async ({ page: alice, browser }) => {
   const url = await create(alice, "Emoji test");
   const bob = await join(browser, url, "Bob");
   try {
     await expect(alice.getByText("已连接 1 人", { exact: true })).toBeVisible();
     const input = alice.getByRole("textbox", { name: "聊天消息" });
     await input.fill("AreplaceB");
-    await input.evaluate((element: HTMLInputElement) => element.setSelectionRange(1, 8));
+    await input.evaluate(element => {
+      const range = document.createRange();
+      range.setStart(element.firstChild!, 1);
+      range.setEnd(element.firstChild!, 8);
+      window.getSelection()!.removeAllRanges();
+      window.getSelection()!.addRange(range);
+    });
     const trigger = alice.getByRole("button", { name: "Emoji", exact: true });
     await trigger.click();
     const picker = alice.getByRole("region", { name: "Emoji", exact: true });
-    await picker.getByRole("button", { name: "动物", exact: true }).click();
+    const tabs = picker.locator(".emoji-tabs").getByRole("button");
+    await expect(tabs).toHaveCount(3);
+    expect(await tabs.allTextContents()).toEqual(["", "", ""]);
+    await tabs.first().focus();
+    await expect(picker.getByRole("tooltip", { name: "最近使用" })).toBeVisible();
+    await expect(picker.locator(".emoji-grid")).toHaveCount(1);
+    await expect(picker.locator(".emoji-categories")).toHaveCount(0);
     await expect(picker.getByRole("button", { name: "猫", exact: true })).toBeVisible();
     const search = picker.getByRole("searchbox");
+    await search.fill("ラーメン");
+    await expect(picker.getByRole("button", { name: "拉面", exact: true })).toBeVisible();
     await search.fill("heart");
     await search.press("ArrowDown");
     await alice.keyboard.press("Enter");
-    await expect(input).toHaveValue("A❤️B");
+    await expect(input).toHaveText("A❤️B");
     await picker.getByRole("button", { name: "爱心 喜欢", exact: true }).click();
-    await expect(input).toHaveValue("A❤️😍B");
+    await expect(input).toHaveText("A❤️😍B");
     await alice.keyboard.press("Escape");
     await expect(picker).toHaveCount(0);
     await alice.getByRole("button", { name: "发送消息" }).click();
@@ -83,7 +114,7 @@ test("images stay P2P with local compression, confirmed sending, preview and his
         sent.files++;
         sent.max = Math.max(sent.max, data.byteLength);
       }
-      if (this.label === "meshchat-chat" && typeof data === "string" && JSON.parse(data).message?.type === "image") {
+      if (this.label === "meshchat-chat" && typeof data === "string" && JSON.parse(data).message?.type === "rich") {
         sent.metadata += data.length;
       }
       Reflect.apply(original, this, [data]);
@@ -102,24 +133,25 @@ test("images stay P2P with local compression, confirmed sending, preview and his
     await choose(alice, "over.png", "image/png", { pad: 20_000_001 });
     await expect(alice.getByRole("alert").filter({ hasText: "原始图片不能超过" })).toBeVisible();
     await choose(alice, "large.gif", "image/gif", { pad: 2_000_001 });
-    let dialog = alice.getByRole("dialog", { name: "图片需要压缩才能发送" });
+    let dialog = alice.getByRole("dialog", { name: "图片需要压缩才能插入" });
     await expect(dialog).toContainText("GIF 动画将丢失");
     await dialog.getByRole("button", { name: "取消", exact: true }).click();
     await expect(bob.getByRole("log").getByRole("img")).toHaveCount(0);
 
     for (const [name, mime] of [["photo.jpg", "image/jpeg"], ["animated.gif", "image/gif"], ["photo.webp", "image/webp"]]) {
       await choose(alice, name, mime);
-      dialog = alice.getByRole("dialog", { name: "发送图片？" });
-      await expect(dialog).toContainText(name);
-      await dialog.getByRole("button", { name: "发送图片", exact: true }).click();
+      await expect(alice.locator(".composer-picture img")).toHaveAttribute("alt", name);
+      await expect(bob.getByRole("button", { name: "预览图片：" + name })).toHaveCount(0);
+      await alice.getByRole("button", { name: "发送消息" }).click();
       await expect(bob.getByRole("button", { name: "预览图片：" + name })).toBeVisible();
       await expect(alice.locator(".message").filter({ hasText: name })).toContainText("已送达 1 人");
     }
     await bob.getByRole("button", { name: "语音大厅", exact: true }).click();
     await choose(alice, "alpha.png", "image/png", { width: 2800, pad: 2_000_001 });
-    dialog = alice.getByRole("dialog", { name: "图片需要压缩才能发送" });
+    dialog = alice.getByRole("dialog", { name: "图片需要压缩才能插入" });
     await expect(dialog).toContainText("2800 × 64");
-    await dialog.getByRole("button", { name: "压缩并发送", exact: true }).click();
+    await dialog.getByRole("button", { name: "压缩并插入", exact: true }).click();
+    await alice.getByRole("button", { name: "发送消息" }).click();
     const notification = bob.getByRole("complementary", { name: "消息通知" }).getByRole("button", { name: /Alice · 发送了一张图片/ });
     await notification.click();
     const received = bob.getByRole("button", { name: "预览图片：alpha.webp" });
@@ -160,6 +192,148 @@ test("images stay P2P with local compression, confirmed sending, preview and his
   } finally { await bob.context().close(); }
 });
 
+test("a received photo is saved locally, deduplicated, then shared again inside a mixed draft", async ({ page: alice, browser }) => {
+  const url = await create(alice, "Meme exchange");
+  const bob = await join(browser, url, "Bob");
+  try {
+    await expect(alice.getByText("已连接 1 人", { exact: true })).toBeVisible();
+    await choose(alice, "wide.png", "image/png", { width: 300 });
+    await expect(alice.locator(".composer-picture")).toHaveCount(1);
+    await alice.getByRole("button", { name: "发送消息" }).click();
+    const source = bob.getByRole("button", { name: "预览图片：wide.png" });
+    await expect(source).toBeVisible();
+    const thumb = source.getByRole("img");
+    const original = await thumb.getAttribute("src");
+    const requests: string[] = [];
+    const observe = (request: import("@playwright/test").Request) => { if (/^https?:/.test(request.url())) requests.push(request.url()); };
+    bob.on("request", observe);
+    const makeMeme = bob.getByRole("dialog", { name: "保存为我的 Meme", exact: true });
+    await source.hover();
+    await bob.getByRole("log").getByRole("button", { name: "保存为我的 Meme" }).click();
+    await expect(makeMeme).toContainText("128 像素");
+    await makeMeme.getByLabel("Meme 名称").fill("Local sticker");
+    await makeMeme.getByRole("button", { name: "压缩并保存" }).click();
+    await expect(bob.getByText("已保存到我的 Meme。")).toBeVisible();
+    await expect(thumb).toHaveAttribute("src", original!);
+    expect(await thumb.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(300);
+    await source.click();
+    const preview = bob.getByRole("dialog", { name: "图片预览" });
+    await preview.getByRole("button", { name: "保存为我的 Meme" }).click();
+    await makeMeme.getByRole("button", { name: "压缩并保存" }).click();
+    await expect(bob.getByText("这张图片已在 Meme 库中。")).toBeVisible();
+    await preview.getByRole("button", { name: "关闭弹窗" }).click();
+    bob.off("request", observe);
+    expect(requests).toEqual([]);
+
+    await bob.reload();
+    await expect(bob.getByText("信令已连接", { exact: true })).toBeVisible();
+    const editor = bob.getByRole("textbox", { name: "聊天消息" });
+    await editor.fill("begin end");
+    await editor.press("Home");
+    for (let step = 0; step < 6; step++) await editor.press("ArrowRight");
+    const trigger = bob.getByRole("button", { name: "Emoji", exact: true });
+    const picker = bob.getByRole("region", { name: "Emoji", exact: true });
+    await trigger.click();
+    await picker.getByRole("button", { name: "笑哭 哈哈", exact: true }).click();
+    await picker.getByRole("button", { name: "最近使用" }).click();
+    const recent = picker.getByRole("group", { name: "最近使用" }).getByRole("button");
+    expect(await recent.evaluateAll(items => items.map(item => item.getAttribute("aria-label")))).toEqual(["笑哭 哈哈", "Local sticker"]);
+    const geometry = await recent.evaluateAll(items => items.map(item => [item.clientWidth, item.clientHeight]));
+    expect(geometry[0]).toEqual(geometry[1]);
+    await picker.getByRole("button", { name: "自定义 Meme" }).click();
+    await picker.getByRole("button", { name: "Local sticker" }).click();
+    await expect(editor.locator(".composer-picture-inline")).toHaveCount(1);
+    await editor.press("End");
+    await paste(bob, ["paste-one.png", "paste-two.png"], " tail");
+    await expect(editor.locator(".composer-picture-block")).toHaveCount(2);
+    await paste(bob, [], " final");
+    await expect(editor).toContainText("final");
+    const removed = editor.getByRole("button", { name: "移除图片：paste-two.png" });
+    const temporary = await editor.getByRole("img", { name: "paste-two.png" }).getAttribute("src");
+    await removed.focus();
+    await bob.keyboard.press("Delete");
+    await expect(removed).toHaveCount(0);
+    expect(await bob.evaluate(url => fetch(url!).then(() => false, () => true), temporary)).toBe(true);
+    await paste(bob, ["paste-three.png"]);
+    await expect(editor.locator(".composer-picture-block")).toHaveCount(2);
+    await editor.dispatchEvent("compositionstart", { data: "語" });
+    await editor.dispatchEvent("keydown", { key: "Enter", code: "Enter", isComposing: true, keyCode: 229 });
+    await expect(alice.getByRole("log").getByText(/begin.*end/)).toHaveCount(0);
+    await editor.dispatchEvent("compositionend", { data: "語" });
+    await bob.getByRole("button", { name: "发送消息" }).click();
+    const mixed = alice.locator(".message").filter({ hasText: "begin 😂" });
+    await expect(mixed.getByRole("img")).toHaveCount(3);
+    expect(await mixed.locator(".message-body").evaluate(element => [...element.childNodes].map(child =>
+      child.nodeType === Node.TEXT_NODE ? child.textContent : (child as Element).querySelector("button")?.getAttribute("aria-label"))))
+      .toEqual(["begin 😂", "预览图片：Local sticker.webp", "end tail", "预览图片：paste-one.png", "预览图片：paste-three.png", " final"]);
+    await expect(bob.locator(".message").filter({ hasText: "begin 😂" })).toContainText("已送达 1 人");
+    await mixed.locator(".chat-image-inline").hover();
+    await mixed.locator(".chat-image-inline").getByRole("button", { name: "保存为我的 Meme" }).click();
+    const inlineSave = alice.getByRole("dialog", { name: "保存为我的 Meme", exact: true });
+    await inlineSave.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(alice.getByText("已保存到我的 Meme。")).toBeVisible();
+
+    await trigger.click();
+    await picker.getByRole("button", { name: "管理 Meme" }).click();
+    await picker.getByRole("button", { name: "编辑 Meme 名称" }).click();
+    const rename = bob.getByRole("dialog", { name: "编辑 Meme 名称" });
+    await rename.getByLabel("Meme 名称").fill("Renamed sticker");
+    await rename.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(picker.getByText("Renamed sticker", { exact: true })).toBeVisible();
+    await picker.getByRole("button", { name: "删除自定义 Emoji" }).click();
+    await expect(picker.getByText("Renamed sticker", { exact: true })).toHaveCount(0);
+    await picker.getByRole("button", { name: "最近使用" }).click();
+    await expect(recent).toHaveCount(1);
+    await expect(recent.first()).toHaveAccessibleName("笑哭 哈哈");
+  } finally { await bob.context().close(); }
+});
+
+test("custom meme uploads confirm oversized GIF conversion and enforce the IndexedDB limit", async ({ page }) => {
+  await create(page, "Meme limits");
+  const trigger = page.getByRole("button", { name: "Emoji", exact: true });
+  await trigger.click();
+  await page.getByRole("button", { name: "自定义 Meme" }).click();
+  await choose(page, "loop.gif", "image/gif", { pad: 129_000, meme: true });
+  const save = page.getByRole("dialog", { name: "保存为我的 Meme", exact: true });
+  await expect(save).toContainText("GIF 动画将丢失");
+  await save.getByRole("button", { name: "取消" }).click();
+  await expect(page.getByText("还没有自定义 Meme。")).toBeVisible();
+  await choose(page, "loop.gif", "image/gif", { meme: true });
+  await expect(save.getByText("GIF 动画将丢失", { exact: false })).toHaveCount(0);
+  await save.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(page.getByRole("button", { name: "loop", exact: true })).toBeVisible();
+  const stored = await page.evaluate(() => new Promise<{ count: number; type: string }>((resolve, reject) => {
+    const request = indexedDB.open("meshchat.emoji", 1);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const tx = db.transaction("memes", "readwrite");
+      const store = tx.objectStore("memes");
+      const query = store.getAll();
+      query.onsuccess = () => {
+        const [first] = query.result;
+        for (let i = 1; i < 40; i++) store.put({ ...first, id: crypto.randomUUID(), name: "Fixture " + i, digest: String(i) });
+        localStorage.setItem("meshchat.recentEmoji.v1", JSON.stringify([
+          { type: "custom", customEmojiId: first.id, usageCount: 1, lastUsedAt: 1 },
+          { type: "custom", customEmojiId: crypto.randomUUID(), usageCount: 20, lastUsedAt: 2 },
+        ]));
+        tx.oncomplete = () => { db.close(); resolve({ count: query.result.length, type: first.blob.type }); };
+      };
+      tx.onabort = () => reject(tx.error);
+    };
+  }));
+  expect(stored).toEqual({ count: 1, type: "image/gif" });
+  await choose(page, "extra.png", "image/png", { meme: true });
+  await expect(save.getByRole("alert")).toContainText("已达 40 个");
+  await save.getByRole("button", { name: "取消" }).click();
+  await page.reload();
+  await expect(page.getByText("信令已连接", { exact: true })).toBeVisible();
+  await trigger.click();
+  await page.getByRole("button", { name: "最近使用" }).click();
+  await expect(page.getByRole("group", { name: "最近使用" }).getByRole("button")).toHaveCount(1);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("meshchat.recentEmoji.v1")!).length)).toBe(1);
+});
+
 test("sidebar shortcuts and live Opus caps preserve peers and Enhanced processing", async ({ page: alice, browser }) => {
   await alice.addInitScript(() => {
     const evidence = { peers: [] as RTCPeerConnection[], contexts: 0, worklets: 0, capture: 0, restarts: 0 };
@@ -196,6 +370,11 @@ test("sidebar shortcuts and live Opus caps preserve peers and Enhanced processin
     await expect.poll(async () => (await sample()).enabled).toBe(true);
     await alice.getByRole("button", { name: "语音大厅", exact: true }).click();
     const card = alice.getByRole("region", { name: "当前房间" });
+    const controls = card.getByRole("button");
+    await expect(controls).toHaveCount(4);
+    expect(await controls.allTextContents()).toEqual(["", "", "", ""]);
+    await controls.first().focus();
+    await expect(card.getByRole("tooltip", { name: "返回当前房间" })).toBeVisible();
     await card.getByRole("button", { name: "静音麦克风" }).click();
     await expect(card.getByRole("button", { name: "开启麦克风" })).toHaveAttribute("aria-pressed", "true");
     expect((await sample()).enabled).toBe(false);
@@ -208,19 +387,20 @@ test("sidebar shortcuts and live Opus caps preserve peers and Enhanced processin
     await expect.poll(async () => (await sample()).enabled).toBe(true);
     await card.getByRole("button", { name: "返回当前房间" }).click();
     await alice.getByRole("button", { name: "音频设置" }).click();
-    await alice.getByRole("combobox", { name: "语音码率" }).selectOption("custom");
-    const slider = alice.getByRole("slider", { name: "自定义音频码率上限" });
+    const slider = alice.getByRole("slider", { name: "最大音频码率上限" });
+    await expect(slider).toHaveValue("32");
+    await alice.getByRole("combobox", { name: "语音码率" }).selectOption("manual");
     await slider.press("Home");
-    await expect.poll(async () => (await sample()).caps, { timeout: 1800 }).toEqual([16000]);
+    await expect.poll(async () => (await sample()).caps, { timeout: 1800 }).toEqual([8000]);
     await alice.getByLabel("音频处理模式").selectOption("enhanced");
     await expect(alice.getByText("增强降噪已运行")).toBeVisible({ timeout: 18000 });
     const enhanced = await sample();
-    expect(enhanced).toMatchObject({ worklets: 1, contexts: 1, peers: 1, caps: [16000] });
+    expect(enhanced).toMatchObject({ worklets: 1, contexts: 1, peers: 1, caps: [8000] });
     await slider.press("End");
-    await expect.poll(async () => (await sample()).caps, { timeout: 1800 }).toEqual([64000]);
-    expect(await sample()).toEqual({ ...enhanced, caps: [64000] });
+    await expect.poll(async () => (await sample()).caps, { timeout: 1800 }).toEqual([128000]);
+    expect(await sample()).toEqual({ ...enhanced, caps: [128000] });
     carol = await join(browser, url, "Carol");
-    await expect.poll(async () => (await sample()).caps).toEqual([64000, 64000]);
+    await expect.poll(async () => (await sample()).caps).toEqual([128000, 128000]);
     await card.getByRole("button", { name: "退出当前房间" }).click();
     await alice.getByRole("dialog", { name: "退出当前房间？" }).getByRole("button", { name: "退出当前房间" }).click();
     await expect(card).toHaveCount(0);
@@ -234,8 +414,9 @@ test("image compression falls back to DOM image decoding and Canvas", async ({ p
   });
   await create(page, "Canvas fallback");
   await choose(page, "fallback.png", "image/png", { width: 2700 });
-  const dialog = page.getByRole("dialog", { name: "图片需要压缩才能发送" });
-  await dialog.getByRole("button", { name: "压缩并发送" }).click();
+  const dialog = page.getByRole("dialog", { name: "图片需要压缩才能插入" });
+  await dialog.getByRole("button", { name: "压缩并插入" }).click();
+  await page.getByRole("button", { name: "发送消息" }).click();
   const preview = page.getByRole("log").getByRole("img");
   await expect(preview).toBeVisible();
   await expect.poll(() => preview.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBe(2560);
@@ -264,6 +445,10 @@ test("meeting tiles and chat use the viewport at desktop, tablet and phone sizes
     };
   });
   await create(page, "Meeting layout");
+  const header = page.locator(".room-heading");
+  await expect(header.getByRole("heading", { name: "Meeting layout" })).toHaveCSS("font-size", /^(19\.2|2[0-4](\.\d+)?)px$/);
+  await expect(header.getByText("信令已连接")).toHaveCount(0);
+  await expect(page.locator(".stage .panel-head").getByText("信令已连接")).toBeVisible();
   const input = page.getByRole("textbox", { name: "聊天消息" });
   for (let i = 0; i < 28; i++) {
     await input.fill("Message " + i + " · " + "Room layout stays readable. ".repeat(8));

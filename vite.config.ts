@@ -4,13 +4,22 @@ import react from "@vitejs/plugin-react";
 import { cloudflare } from "@cloudflare/vite-plugin";
 import { VitePWA } from "vite-plugin-pwa";
 
-function exposeRnnoiseProcessor(): Plugin {
-	const entry = normalizePath(fileURLToPath(import.meta.resolve("@audio/neural-denoise/worklet")));
+function rnnoiseWorklet(): Plugin {
+	const worklet = import.meta.resolve("@audio/neural-denoise/worklet");
+	const entry = normalizePath(fileURLToPath(worklet));
+	const runtime = normalizePath(fileURLToPath(new URL("rnnoise.js", worklet)));
 	return {
-		name: "meshchat-rnnoise-processor",
+		name: "meshchat-rnnoise-worklet",
 		enforce: "pre",
 		transform(source, id) {
-			if (normalizePath(id.split("?")[0]) !== entry) return;
+			const module = normalizePath(id.split("?")[0]);
+			if (module === runtime) {
+				// MeshChat passes the fetched weights to the worklet through processorOptions.
+				const nodeLoader = "if (url.protocol === 'file:') return new Uint8Array((await import('node:fs')).readFileSync(url))";
+				if (!source.includes(nodeLoader)) this.error("Review the pinned RNNoise model loader before upgrading it.");
+				return source.replace(nodeLoader, "");
+			}
+			if (module !== entry) return;
 			const registration = "registerProcessor('neural-denoise', NeuralDenoise)";
 			if (!source.includes(registration)) this.error("Review the pinned RNNoise worklet entry before upgrading it.");
 			// Reuse the upstream processor and framing in our worklet with a lifecycle port.
@@ -19,8 +28,23 @@ function exposeRnnoiseProcessor(): Plugin {
 	};
 }
 
+function zodAnnotationComments(): Plugin {
+	const core = import.meta.resolve("zod/v4/core");
+	const files = ["regexes.js", "util.js"].map(file => normalizePath(fileURLToPath(new URL(file, core))));
+	return {
+		name: "meshchat-zod-annotation-comments",
+		apply: "build",
+		enforce: "pre",
+		transform(source, id) {
+			if (!files.includes(normalizePath(id))) return;
+			// Rollup treats the quoted marker in this prose as an annotation (Zod issue #6619).
+			return source.replace("`@__PURE__`", "pure annotation");
+		},
+	};
+}
+
 export default defineConfig({
-	plugins: [exposeRnnoiseProcessor(), react(), cloudflare(), VitePWA({
+	plugins: [rnnoiseWorklet(), zodAnnotationComments(), react(), cloudflare(), VitePWA({
 		outDir: "dist/client",
 		manifest: false,
 		injectRegister: null,
@@ -39,7 +63,7 @@ export default defineConfig({
 		},
 	})],
 	optimizeDeps: { exclude: ["@audio/neural-denoise/worklet"] },
-	worker: { format: "es", plugins: () => [exposeRnnoiseProcessor()] },
+	worker: { format: "es", plugins: () => [rnnoiseWorklet()] },
 	server: {
 		port: 5173,
 		strictPort: true,

@@ -1,22 +1,30 @@
-import type { ChatMessage, ImageAttachment, ImageTransferIssue } from './types';
+import type { ChatMessage, ChatSegment, ImageAttachment, ImageTransferIssue } from './types';
 import { RoomFiles, fileTransferLimits } from './fileTransfer';
-import { imageDigest, imageLimits, messageIdPattern as UUID, needsCompression, parseAttachment, type PreparedImage } from './imageFiles';
+import { imageDigest, imageLimits, messageIdPattern as UUID, needsCompression, parseAttachment, validateReceivedImage, type PreparedImage } from './imageFiles';
+import { attachments, chatLimits, parseRichSegments, segmentText, validSegments, type ComposerSegment } from './chatSegments';
 
 const encoder = new TextEncoder();
 const MAX_FRAME = 16 * 1024;
 const HISTORY_LIMIT = 100;
 const HISTORY_BYTES = 256 * 1024;
+const MAX_OFFERS = HISTORY_LIMIT * chatLimits.attachments + 160;
 const TYPING_IDLE_MS = 1800;
 const TYPING_REFRESH_MS = 1200;
 const TYPING_EXPIRY_MS = 3000;
 const MAX_IMAGE_CACHE = 12_000_000;
 const wireSize = (value: string) => encoder.encode(value).byteLength;
-type WireMessage = Omit<ChatMessage, 'receivedBy' | 'imageTransfer'>;
-type HistoryEntry = { message: WireMessage; offered: boolean };
+type WireMessage = Omit<ChatMessage, 'receivedBy' | 'imageTransfer' | 'attachmentTransfers'>;
+type HistoryEntry = { message: WireMessage; offered: ImageAttachment[] };
 type Download = { image: ImageAttachment; liveSource?: string; sources: Set<string>; current?: string; timer: ReturnType<typeof setTimeout> };
 type Delivery = { progress: number; requested: boolean; complete?: true; issue?: ImageTransferIssue; timer?: ReturnType<typeof setTimeout> };
 const isTransferIssue = (value: unknown): value is ImageTransferIssue =>
   value === 'closed' || value === 'timeout' || value === 'invalid' || value === 'busy';
+
+function toWire(message: WireMessage) {
+  const { id, roomId, senderId, username, createdAt, type, content, image, segments } = message;
+  const base = { id, roomId, senderId, username, createdAt, type };
+  return type === 'rich' ? { ...base, segments } : { ...base, content, image };
+}
 
 function parseMessage(input: unknown, roomId: string): WireMessage | undefined {
   if (!input || typeof input !== 'object') return;
@@ -30,7 +38,13 @@ function parseMessage(input: unknown, roomId: string): WireMessage | undefined {
     if (!image || m.content !== '') return;
     return { roomId, id: m.id, senderId: m.senderId, username: m.username, content: '', createdAt: m.createdAt!, type: 'image', image };
   }
-  if (m.type !== 'text' || typeof m.content !== 'string' || !m.content.trim() || m.content.length > 2000) return;
+  if (m.type === 'rich') {
+    const segments = parseRichSegments(m.segments, m.id);
+    if (!segments) return;
+    return { roomId, id: m.id, senderId: m.senderId, username: m.username,
+      content: segmentText(segments), createdAt: m.createdAt!, type: 'rich', segments };
+  }
+  if (m.type !== 'text' || typeof m.content !== 'string' || !m.content.trim() || m.content.length > chatLimits.text) return;
   return { roomId, id: m.id, senderId: m.senderId, username: m.username, content: m.content,
     createdAt: m.createdAt!, type: m.type };
 }
@@ -53,6 +67,8 @@ export class RoomChat {
   private lastTypingSent?: number;
   private cached: ChatMessage[] = [];
   private images = new Map<string, Blob>();
+  private imageOwners = new Map<string, string>();
+  private liveReceipts = new Map<string, { peerId: string; remaining: Set<string>; failed: boolean }>();
   private imageBytes = 0;
   private downloads = new Map<string, Download>();
   private deliveries = new Map<string, Map<string, Delivery>>();
@@ -80,26 +96,33 @@ export class RoomChat {
     // Bound memory even for rooms that stay open for days.
     for (const m of this.cached.slice(0, -1000)) {
       this.messages.delete(m.id);
-      this.dropImage(m.id);
-      this.dropDownload(m.id);
-      this.clearDeliveries(m.id);
-      for (const peer of this.peers.values()) peer.offers.delete(m.id);
+      this.liveReceipts.delete(m.id);
+      for (const image of attachments(m)) {
+        this.imageOwners.delete(image.id);
+        this.dropImage(image.id);
+        this.dropDownload(image.id);
+        this.clearDeliveries(image.id);
+        for (const peer of this.peers.values()) peer.offers.delete(image.id);
+      }
     }
     this.cached = this.cached.slice(-1000);
     this.changed();
   }
   private add(m: WireMessage) {
-    if (this.seenIds.has(m.id)) return;
+    const images = attachments(m);
+    if (this.seenIds.has(m.id) || images.some(image => this.imageOwners.has(image.id))) return;
     this.seenIds.add(m.id);
     if (this.seenIds.size > 6000) this.seenIds.delete(this.seenIds.values().next().value!);
-    const message: ChatMessage = { ...m, receivedBy: [],
-      ...(m.type === 'image' ? { imageTransfer: { state: 'unavailable' as const } } : {}) };
+    const message: ChatMessage = { ...m, receivedBy: [] };
+    for (const image of images) this.imageOwners.set(image.id, m.id);
+    if (m.image) message.imageTransfer = { state: 'unavailable' };
+    if (m.type === 'rich') message.attachmentTransfers = Object.fromEntries(images.map(image => [image.id, { state: 'unavailable' }]));
     this.messages.set(m.id, message);
     return message;
   }
   send(content: string, username: string) {
     content = content.trim();
-    if (!content || content.length > 2000) throw new Error('消息长度应为 1 至 2000 个字符。');
+    if (!content || content.length > chatLimits.text) throw new Error('消息长度应为 1 至 2000 个字符。');
     this.setTyping(false);
     const message: WireMessage = { id: crypto.randomUUID(), roomId: this.roomId, senderId: this.selfId,
       username, content, createdAt: Date.now(), type: 'text' };
@@ -114,26 +137,63 @@ export class RoomChat {
     const image = parseAttachment({ ...metadata, id, digest: await imageDigest(blob) }, id);
     signal?.throwIfAborted();
     if (this.closed || !image) throw new Error('图片发送失败。');
-    this.setTyping(false);
     const message: WireMessage = { id, roomId: this.roomId, senderId: this.selfId, username, createdAt: Date.now(), type: 'image', content: '', image };
-    this.add(message);
-    this.cacheImage(id, blob);
-    const deliveries = new Map<string, Delivery>();
-    for (const [peerId, peer] of this.peers) {
-      if (!this.files.ready(peerId) || !this.ready(peerId)) continue;
-      const sent = this.enqueue(peer, { type: 'chat.message', message });
-      if (sent) this.offer(peer, id, 'live');
-      deliveries.set(peerId, { progress: 0, requested: false, issue: sent ? undefined : 'busy',
-        timer: sent ? setTimeout(() => this.markDelivery(peerId, id, 0, 'timeout'), fileTransferLimits.duration) : undefined });
+    this.sendWithImages(message, new Map([[id, blob]]));
+  }
+
+  async sendRich(parts: readonly ComposerSegment[], username: string, signal?: AbortSignal) {
+    if (!validSegments(parts)) throw new Error('每条消息最多 2000 个字符、4 张图片，图片合计最多 4 MB。');
+    if (!parts.some(part => part.type === 'image')) { this.send(segmentText(parts), username); return; }
+    const id = crypto.randomUUID();
+    const blobs = new Map<string, Blob>();
+    const segments: ChatSegment[] = [];
+    for (const part of parts) {
+      if (part.type === 'text') {
+        if (part.text) segments.push(part);
+        continue;
+      }
+      const { blob, ...metadata } = part.image;
+      const attachmentId = crypto.randomUUID();
+      const image = parseAttachment({ ...metadata, id: attachmentId, digest: await imageDigest(blob) }, attachmentId);
+      signal?.throwIfAborted();
+      if (!image || !await validateReceivedImage(blob, image, false)) throw new Error('图片校验失败或文件已从缓存移除。');
+      blobs.set(attachmentId, blob);
+      segments.push({ type: 'image', presentation: part.presentation, image });
     }
-    if (deliveries.size) {
-      this.deliveries.set(id, deliveries);
-      this.updateDelivery(id);
-    } else this.setImageTransfer(id, undefined);
+    signal?.throwIfAborted();
+    if (this.closed) throw new Error('消息发送失败。');
+    const message: WireMessage = { id, roomId: this.roomId, senderId: this.selfId, username,
+      createdAt: Date.now(), type: 'rich', content: segmentText(segments), segments };
+    this.sendWithImages(message, blobs);
+  }
+
+  private sendWithImages(message: WireMessage, blobs: Map<string, Blob>) {
+    // Rich content is reconstructed from its segments, keeping control frames under SCTP's 16 KiB limit.
+    const wire = toWire(message);
+    if (wireSize(JSON.stringify({ type: 'chat.message', roomId: this.roomId, message: wire })) > MAX_FRAME) {
+      throw new Error('消息太长，请缩短文字或图片名称。');
+    }
+    this.setTyping(false);
+    this.add(message);
+    for (const [id, blob] of blobs) {
+      this.cacheImage(id, blob);
+      this.deliveries.set(id, new Map());
+    }
+    for (const [peerId, peer] of this.peers) {
+      if (!this.ready(peerId)) continue;
+      const sent = this.enqueue(peer, { type: 'chat.message', message: wire });
+      for (const id of blobs.keys()) {
+        if (sent) this.offer(peer, id, 'live');
+        this.deliveries.get(id)!.set(peerId, { progress: 0, requested: false, issue: sent ? undefined : 'busy',
+          timer: sent ? setTimeout(() => this.markDelivery(peerId, id, 0, 'timeout'), fileTransferLimits.duration) : undefined });
+      }
+    }
+    for (const id of blobs.keys()) this.updateDelivery(id);
   }
 
   private offer(peer: ChatPeer, id: string, purpose: 'live' | 'history') {
-    if (peer.offers.size >= 160) peer.offers.delete(peer.offers.keys().next().value!);
+    if (peer.offers.get(id) === 'live') return;
+    if (peer.offers.size >= MAX_OFFERS && !peer.offers.has(id)) peer.offers.delete(peer.offers.keys().next().value!);
     peer.offers.set(id, purpose);
   }
 
@@ -148,34 +208,39 @@ export class RoomChat {
     while (this.imageBytes + blob.size > MAX_IMAGE_CACHE && this.images.size) {
       const oldest = this.images.keys().next().value!;
       this.dropImage(oldest);
-      const message = this.messages.get(oldest);
-      if (message) this.messages.set(oldest, { ...message, imageTransfer: { state: 'unavailable' } });
+      this.setImageTransfer(oldest, { state: 'unavailable' }, false);
     }
     this.images.set(id, blob);
     this.imageBytes += blob.size;
   }
 
-  private setImageTransfer(id: string, imageTransfer: ChatMessage['imageTransfer']) {
-    const message = this.messages.get(id);
+  private setImageTransfer(id: string, imageTransfer: ChatMessage['imageTransfer'], publish = true) {
+    const message = this.messages.get(this.imageOwners.get(id) ?? '');
     if (this.closed || !message) return;
-    this.messages.set(id, { ...message, imageTransfer });
-    this.update();
+    if (message.type === 'rich') {
+      const attachmentTransfers = { ...message.attachmentTransfers };
+      if (imageTransfer) attachmentTransfers[id] = imageTransfer;
+      else delete attachmentTransfers[id];
+      this.messages.set(message.id, { ...message, attachmentTransfers });
+    } else this.messages.set(message.id, { ...message, imageTransfer });
+    if (publish) this.update();
   }
 
-  private requestImage(peer: ChatPeer, peerId: string, message: WireMessage, live: boolean) {
-    const image = message.image;
-    const known = this.messages.get(message.id)?.image;
-    if (this.closed || this.peers.get(peerId) !== peer || !image || !known || known.digest !== image.digest || this.images.has(message.id)) return;
+  private requestImage(peer: ChatPeer, peerId: string, message: WireMessage, image: ImageAttachment, live: boolean) {
+    const saved = this.messages.get(message.id);
+    const known = saved && attachments(saved).find(item => item.id === image.id);
+    if (this.closed || this.peers.get(peerId) !== peer || !known || known.digest !== image.digest || this.images.has(image.id)) return;
     let download = this.downloads.get(image.id);
     if (!download) {
       download = { image: known, sources: new Set(), liveSource: live ? peerId : undefined, timer: setTimeout(() => {
         this.dropDownload(image.id);
-        if (!this.images.has(image.id)) this.setImageTransfer(image.id, { state: live ? 'failed' : 'unavailable', issue: 'timeout' });
+        if (!this.images.has(image.id)) this.failImage(image.id, download?.liveSource, 'timeout');
         this.startDownloads();
       }, fileTransferLimits.duration) };
       this.downloads.set(image.id, download);
       this.setImageTransfer(image.id, { state: 'receiving', progress: 0 });
     }
+    if (live) download.liveSource = peerId;
     download.sources.add(peerId);
     this.startDownloads();
   }
@@ -201,7 +266,7 @@ export class RoomChat {
       }
       if (!download.current && !download.sources.size && this.downloads.get(id) === download) {
         this.dropDownload(id);
-        this.setImageTransfer(id, { state: download.liveSource ? 'failed' : 'unavailable' });
+        this.failImage(id, download.liveSource, 'busy');
       }
     }
   }
@@ -222,18 +287,35 @@ export class RoomChat {
     if (blob) {
       this.dropDownload(id);
       this.cacheImage(id, blob);
-      if (download.liveSource === peerId && peer) this.enqueue(peer, { type: 'chat.ack', messageId: id });
       this.setImageTransfer(id, undefined);
-      const message = this.messages.get(id);
-      if (message && download.liveSource) this.incoming?.(message);
+      this.settleReceipt(id, false);
     } else {
       if (download.liveSource === peerId && peer) this.enqueue(peer, { type: 'chat.file.reject', messageId: id, issue });
       if (!download.sources.size) {
         this.dropDownload(id);
-        this.setImageTransfer(id, { state: download.liveSource ? 'failed' : 'unavailable', issue });
+        this.failImage(id, download.liveSource, issue);
       }
     }
     this.startDownloads();
+  }
+
+  private failImage(id: string, liveSource?: string, issue?: ImageTransferIssue) {
+    this.setImageTransfer(id, { state: liveSource ? 'failed' : 'unavailable', issue });
+    this.settleReceipt(id, true);
+  }
+
+  private settleReceipt(attachmentId: string, failed: boolean) {
+    const messageId = this.imageOwners.get(attachmentId);
+    if (!messageId) return;
+    const receipt = this.liveReceipts.get(messageId);
+    if (!receipt?.remaining.delete(attachmentId)) return;
+    receipt.failed ||= failed;
+    if (receipt.remaining.size) return;
+    this.liveReceipts.delete(messageId);
+    const peer = this.peers.get(receipt.peerId);
+    if (!receipt.failed && peer) this.enqueue(peer, { type: 'chat.ack', messageId });
+    const message = this.messages.get(messageId);
+    if (message && (!receipt.failed || message.content.trim())) this.incoming?.(message);
   }
 
   private clearDeliveries(id: string) {
@@ -324,7 +406,7 @@ export class RoomChat {
     peer.history = undefined;
     for (const { message } of entries) this.add(message);
     for (const { message, offered } of entries) {
-      if (offered) this.requestImage(peer, id, message, false);
+      for (const image of offered) this.requestImage(peer, id, message, image, false);
     }
     this.update();
   }
@@ -337,16 +419,21 @@ export class RoomChat {
       const m = available[i];
       const message = parseMessage(m, this.roomId);
       if (!message) continue;
-      const attachment = message.image;
-      const offer = Boolean(attachment && attachment.size <= peer.historyBudget && this.images.has(message.id));
-      const frame = { type: 'chat.history.batch', senderId: this.selfId, messages: [message], hasMore: true,
-        ...(offer ? { imageAvailable: message.id } : {}) };
+      let budget = peer.historyBudget;
+      const offered = attachments(message).filter(image => {
+        if (image.size > budget || !this.images.has(image.id)) return false;
+        budget -= image.size;
+        return true;
+      });
+      const frame = { type: 'chat.history.batch', senderId: this.selfId, messages: [toWire(message)], hasMore: true,
+        ...(offered.length && (message.type === 'image' ? { imageAvailable: message.id }
+          : { attachmentsAvailable: offered.map(image => image.id) })) };
       const size = wireSize(JSON.stringify({ roomId: this.roomId, ...frame }));
       if (bytes + size > HISTORY_BYTES - 512) break;
       bytes += size;
-      if (this.enqueue(peer, frame) && offer && attachment) {
-        peer.historyBudget -= attachment.size;
-        this.offer(peer, message.id, 'history');
+      if (this.enqueue(peer, frame)) {
+        peer.historyBudget = budget;
+        for (const image of offered) this.offer(peer, image.id, 'history');
       }
     }
     this.enqueue(peer, { type: 'chat.history.batch', senderId: this.selfId, messages: [], hasMore: false });
@@ -361,9 +448,17 @@ export class RoomChat {
         const m = parseMessage(frame.message, this.roomId);
         if (!m || m.senderId !== id) return;
         const added = this.add(m);
-        if (m.image) {
-          if (added) { this.update(); this.requestImage(peer, id, m, true); }
-          else if (this.images.has(m.id)) this.enqueue(peer, { type: 'chat.ack', messageId: m.id });
+        const images = attachments(m);
+        if (images.length) {
+          if (added) {
+            this.liveReceipts.set(m.id, { peerId: id, remaining: new Set(images.map(image => image.id)), failed: false });
+            this.update();
+            for (const image of images) this.requestImage(peer, id, m, image, true);
+          } else {
+            const known = this.messages.get(m.id);
+            if (known && known.senderId === id && JSON.stringify(toWire(known)) === JSON.stringify(toWire(m))
+              && images.every(image => this.images.has(image.id))) this.enqueue(peer, { type: 'chat.ack', messageId: m.id });
+          }
           break;
         }
         this.enqueue(peer, { type: 'chat.ack', messageId: m.id });
@@ -379,28 +474,31 @@ export class RoomChat {
       case 'chat.ack': {
         const m = this.messages.get(frame.messageId);
         if (!m || m.senderId !== this.selfId || m.receivedBy.includes(id)) return;
-        const delivery = this.deliveries.get(m.id)?.get(id);
-        if (m.image && (!delivery?.requested || delivery.issue)) return;
+        const deliveries = attachments(m).map(image => ({ id: image.id, delivery: this.deliveries.get(image.id)?.get(id) }));
+        if (deliveries.some(({ delivery }) => !delivery?.requested || delivery.issue || delivery.progress !== 1)) return;
         this.messages.set(m.id, { ...m, receivedBy: [...m.receivedBy, id] });
-        if (delivery) {
+        for (const { id, delivery } of deliveries) {
+          if (!delivery) continue;
           delivery.complete = true;
-          delivery.progress = 1;
           clearTimeout(delivery.timer);
-          this.updateDelivery(m.id);
-        } else this.update();
+          this.updateDelivery(id);
+        }
+        if (!deliveries.length) this.update();
         break;
       }
       case 'chat.file.request': {
-        const m = this.messages.get(frame.messageId);
-        const purpose = peer.offers.get(frame.messageId);
-        if (!m?.image || !purpose) return;
-        peer.offers.delete(m.id);
-        const delivery = this.deliveries.get(m.id)?.get(id);
+        const attachmentId = frame.messageId;
+        const m = this.messages.get(this.imageOwners.get(attachmentId) ?? '');
+        const image = m && attachments(m).find(image => image.id === attachmentId);
+        const purpose = peer.offers.get(attachmentId);
+        if (!image || !purpose) return;
+        peer.offers.delete(attachmentId);
+        const delivery = this.deliveries.get(attachmentId)?.get(id);
         if (delivery && purpose === 'live') delivery.requested = true;
-        const failed = (issue: ImageTransferIssue) => this.enqueue(peer, { type: 'chat.file.failed', messageId: m.id, issue });
+        const failed = (issue: ImageTransferIssue) => this.enqueue(peer, { type: 'chat.file.failed', messageId: attachmentId, issue });
         if (purpose === 'history' && !this.shareHistory) { failed('closed'); return; }
-        this.files.send(id, m.image, () => purpose !== 'history' || this.shareHistory ? this.images.get(m.id) : undefined, (progress, issue) => {
-          if (purpose === 'live') this.markDelivery(id, m.id, progress, issue);
+        this.files.send(id, image, () => purpose !== 'history' || this.shareHistory ? this.images.get(attachmentId) : undefined, (progress, issue) => {
+          if (purpose === 'live') this.markDelivery(id, attachmentId, progress, issue);
           if (issue && this.peers.get(id) === peer) failed(issue);
         });
         break;
@@ -427,7 +525,12 @@ export class RoomChat {
         }
         for (const value of frame.messages) {
           const message = parseMessage(value, this.roomId);
-          if (message) history.messages.push({ message, offered: Boolean(message.image && frame.imageAvailable === message.id) });
+          if (!message) continue;
+          const offered = attachments(message).filter(image => message.type === 'image'
+            ? frame.imageAvailable === image.id
+            : Array.isArray(frame.attachmentsAvailable) && frame.attachmentsAvailable.length <= chatLimits.attachments
+              && frame.attachmentsAvailable.includes(image.id));
+          history.messages.push({ message, offered });
         }
         if (frame.hasMore === false) this.finish(id, peer);
       }
@@ -459,7 +562,7 @@ export class RoomChat {
     for (const [messageId, download] of this.downloads) {
       if (download.sources.delete(id) && !download.current && !download.sources.size) {
         this.dropDownload(messageId);
-        this.setImageTransfer(messageId, { state: download.liveSource ? 'failed' : 'unavailable', issue: 'closed' });
+        this.failImage(messageId, download.liveSource, 'closed');
       }
     }
     for (const messageId of this.deliveries.keys()) this.markDelivery(id, messageId, 0, 'closed');
@@ -477,6 +580,8 @@ export class RoomChat {
     for (const id of this.downloads.keys()) this.dropDownload(id);
     for (const id of this.deliveries.keys()) this.clearDeliveries(id);
     this.images.clear();
+    this.imageOwners.clear();
+    this.liveReceipts.clear();
     this.imageBytes = 0;
     this.messages.clear();
     this.seenIds.clear();

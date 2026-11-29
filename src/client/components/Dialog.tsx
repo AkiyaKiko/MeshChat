@@ -15,7 +15,7 @@ export function Dialog({ title, onClose, children, wide = false }: { title: stri
   }, []);
   return <dialog className={wide ? "dialog wide-dialog" : "dialog"} ref={ref} aria-labelledby={titleId} onCancel={event => { event.preventDefault(); onClose(); }}
     onClick={e => { if (e.target === ref.current) { const b = e.currentTarget.getBoundingClientRect(); if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) onClose(); } }}>
-    <div className="dialog-head"><h2 id={titleId}>{title}</h2><Button size="icon" variant="ghost" aria-label={t("关闭弹窗")} onClick={onClose}><X /></Button></div>
+    <div className="dialog-head"><h2 id={titleId}>{title}</h2><Button type="button" size="icon" variant="ghost" aria-label={t("关闭弹窗")} onClick={onClose}><X /></Button></div>
     {children}
   </dialog>;
 }

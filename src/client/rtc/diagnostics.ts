@@ -1,4 +1,4 @@
-import type { MeshSettings, PeerStats } from './types';
+import { bitrateRange, normalizeBitrate, type MeshSettings, type PeerStats } from './types';
 
 type Counters = { time: number; bytes?: number; received?: { id: string; packets: number; lost: number } };
 export type PreviousSample = { counters?: Counters };
@@ -105,15 +105,21 @@ export async function sampleStats(pc: RTCPeerConnection, previous: PreviousSampl
 }
 
 export function bitrateLimit(settings: MeshSettings, stats: PeerStats) {
-  const custom = Number.isFinite(settings.customKbps) ? settings.customKbps : 32;
-  const rates = { economy: 16, standard: 24, clear: 32, high: 48, custom: Math.max(16, Math.min(64, custom)) };
-  let kbps: number;
-  if (settings.bitrate === 'adaptive') {
-    kbps = (stats.lossPercent ?? 0) >= 5 || (stats.rttMs ?? 0) > 350 ? 16
-      : (stats.lossPercent ?? 0) >= 2 || (stats.rttMs ?? 0) > 180 ? 24 : 32;
-    if (stats.outgoingKbps !== undefined && Number.isFinite(stats.outgoingKbps)) kbps = Math.max(16, Math.min(kbps, stats.outgoingKbps * 0.65));
-  } else kbps = rates[settings.bitrate];
-  return Math.round(kbps * 1000);
+  const cap = normalizeBitrate(settings.maxBitrateKbps);
+  if (settings.bitrateMode === 'manual') return cap * 1000;
+  const { outgoingKbps } = stats;
+  const hasRtt = Number.isFinite(stats.rttMs) && stats.rttMs! >= 0;
+  const hasLoss = Number.isFinite(stats.lossPercent) && stats.lossPercent! >= 0 && stats.lossPercent! <= 100;
+  const rttMs = hasRtt ? stats.rttMs! : 0;
+  const lossPercent = hasLoss ? stats.lossPercent! : 0;
+  const bandwidth = outgoingKbps !== undefined && Number.isFinite(outgoingKbps) && outgoingKbps > 0
+    ? outgoingKbps * 0.65 : undefined;
+  const qualityCap = lossPercent >= 10 || rttMs >= 600 ? 8
+    : lossPercent >= 5 || rttMs > 350 ? 16
+    : lossPercent >= 2 || rttMs > 180 || stats.quality === 'weak' ? 24
+    : stats.connectionState === 'connected' && (bandwidth !== undefined || (hasRtt && hasLoss))
+      ? bitrateRange.max : bitrateRange.initial;
+  return Math.round(Math.max(bitrateRange.min, Math.min(cap, qualityCap, bandwidth ?? Infinity)) * 1000);
 }
 
 const senderUpdates = new WeakMap<RTCRtpSender, Promise<number | undefined>>();

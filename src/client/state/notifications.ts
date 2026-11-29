@@ -34,7 +34,7 @@ export function deliverNotification(event: IncomingMessage, view: { hidden: bool
   logger.debug('notifications', 'Incoming message notification evaluated')
   const { message, room, settings } = event
   const chars = Array.from(message.content.replace(/\s+/g, ' '))
-  const preview = message.type === 'image' ? view.imagePreview ?? '发送了一张图片'
+  const preview = message.type === 'image' || (message.type === 'rich' && !message.content.trim()) ? view.imagePreview ?? '发送了一张图片'
     : chars.length > 140 ? chars.slice(0, 140).join('') + '…' : chars.join('')
   const toast = () => {
     if (settings.inAppNotificationsEnabled) callbacks.toast({

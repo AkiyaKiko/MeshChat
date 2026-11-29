@@ -95,9 +95,15 @@ export function Room({ app, onSettings, onLeave }: { app: MeshChat; onSettings(t
   async function copy() {
     try { const url = await app.inviteLink(); try { await navigator.clipboard.writeText(url); setCopied(true); } catch { setInvite(url); } } catch { /* API displays the error */ }
   }
-  return <main className="main room-view"><div className="room-heading"><div><div className="room-status"><i className={app.status === "connected" ? "online" : ""} />{t(roomStatusText[app.status])}{room.locked && <><LockKeyhole size={14} />{t("已锁定")}</>}</div><h1>{room.name}</h1></div>
+  return <main className="main room-view"><div className="room-heading"><h1>{room.name}</h1>
     <div className="room-actions"><Button variant="secondary" onClick={() => setManage(true)}><Settings2 size={16} />{t("房间设置")}</Button><Button onClick={copy}>{copied ? <Check size={16} /> : <Copy size={16} />}{copied ? t("已复制") : t("复制邀请链接")}</Button></div></div>
-    <div className="room-layout"><section className="stage panel"><div className="panel-head"><h2><AudioLines />{t("语音空间")}</h2><span><UsersRound size={15} />{app.members.length} / {room.maxMembers}</span></div>
+    <div className="room-layout"><section className="stage panel"><div className="panel-head"><h2><AudioLines />{t("语音空间")}</h2>
+      <div className="voice-status">
+        <span className="room-status"><i className={app.status === "connected" ? "online" : ""} />{t(roomStatusText[app.status])}</span>
+        <span aria-label={t("{count} 人在线，最多 {max} 人", { count: app.members.length, max: room.maxMembers })}>
+          <UsersRound size={15} aria-hidden="true" />{app.members.length} / {room.maxMembers}</span>
+        {room.locked && <span role="img" aria-label={t("已锁定")} title={t("已锁定")}><LockKeyhole size={14} /></span>}
+      </div></div>
       <div className="member-grid"><div className="member-tiles">{sorted.map(person => <Participant key={person.participantId} person={person} app={app} owner={person.participantId === room.ownerId} onInspect={() => setSelected(person.participantId)} />)}</div>
       {app.media.relayRequests.map(id => <div key={id} className="relay-request"><p>{t("与 {name} 的直连未成功。允许此连接使用 TURN 中继？", { name: app.members.find(m => m.participantId === id)?.username ?? t("成员") })}</p><Button size="small" onClick={() => mesh?.allowRelay(id)}>{t("允许中继")}</Button><Button size="small" variant="secondary" onClick={() => mesh?.denyRelay(id)}>{t("仅使用直连")}</Button></div>)}</div>
       <div className="voice-controls"><Button size="small" variant="secondary" onClick={() => void app.setMuted(!app.media.muted).catch(() => {})}>{app.media.muted ? <MicOff /> : <Mic />}{app.media.muted ? t("开启麦克风") : t("静音")}</Button><Button size="small" variant="secondary" onClick={() => mesh?.setDeafened(!app.media.deafened)}>{app.media.deafened ? <HeadphoneOff /> : <Headphones />}{app.media.deafened ? t("开启听筒") : t("关闭听筒")}</Button>
