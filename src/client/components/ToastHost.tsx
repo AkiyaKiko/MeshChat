@@ -4,6 +4,7 @@ import { useStore } from 'zustand'
 import { CircleAlert, CircleCheck, Info, TriangleAlert, X } from 'lucide-react'
 import { dismissToast, pauseToast, toasts, type Toast } from '../state/toasts'
 import { useI18n } from '../i18n'
+import { motionProps } from '../lib/komponents-motion'
 
 const icons = { success: CircleCheck, info: Info, warning: TriangleAlert, error: CircleAlert }
 
@@ -37,7 +38,8 @@ function ToastCard({ item }: { item: Toast }) {
     pauseToast(item.id, 'hover', false)
     pauseToast(item.id, 'focus', false)
   }, [item.id])
-  return <div className={'app-toast toast-' + item.type} role={item.type === 'error' ? 'alert' : 'status'}
+  return <div className={'app-toast toast-' + item.type} {...motionProps({ motion: 'slide-up', motionDuration: 180 })}
+    role={item.type === 'error' ? 'alert' : 'status'}
     onMouseEnter={() => pauseToast(item.id, 'hover', true)} onMouseLeave={() => pauseToast(item.id, 'hover', false)}
     onFocus={() => pauseToast(item.id, 'focus', true)}
     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) pauseToast(item.id, 'focus', false) }}>

@@ -1,3 +1,6 @@
+import { Input } from './komponents/input'
+import { StatusDot } from './komponents/status-dot'
+import { motionProps } from '../lib/komponents-motion'
 import { useI18n } from "../i18n";
 import { useEffect, useState } from "react";
 import { Activity, AudioLines, Check, Copy, Crown, Headphones, HeadphoneOff, LockKeyhole, LogOut, Mic, MicOff, Settings2, SignalLow, UsersRound, Volume2 } from "lucide-react";
@@ -55,9 +58,9 @@ function Management({ app, onDone }: { app: MeshChat; onDone(): void }) {
   const [note, setNote] = useState("");
   const owner = app.room?.ownerId === app.selfId;
   return <div className="form-stack">
-    <form onSubmit={async e => { e.preventDefault(); try { await app.rename(name.trim()); onDone(); } catch { /* shown in dialog */ } }}><label>{t("我的房间昵称")}<div className="input-action"><input required value={name} maxLength={24} onChange={e => setName(e.target.value)} /><Button variant="secondary">{t("修改昵称")}</Button></div></label></form>
+    <form onSubmit={async e => { e.preventDefault(); try { await app.rename(name.trim()); onDone(); } catch { /* shown in dialog */ } }}><label>{t("我的房间昵称")}<div className="input-action"><Input required value={name} maxLength={24} onChange={e => setName(e.target.value)} /><Button variant="secondary">{t("修改昵称")}</Button></div></label></form>
     {owner && <><div className="management-line"><span><strong>{t("锁定房间")}</strong><small>{t("锁定后暂停新成员加入。")}</small></span><Button variant="secondary" onClick={() => void app.setLocked(!app.room?.locked).catch(() => {})}>{app.room?.locked ? t("解除锁定") : t("锁定")}</Button></div>
-      <form onSubmit={async e => { e.preventDefault(); try { await app.changePassword(password); setPassword(""); setNote(t("已提交密码更改。")); } catch { /* shown in dialog */ } }}><label>{t("更改房间密码")}<div className="input-action"><input type="password" autoComplete="new-password" value={password} onChange={e => setPassword(e.target.value)} maxLength={128} placeholder={t("留空可移除密码")} /><Button variant="secondary">{t("更新密码")}</Button></div></label></form>
+      <form onSubmit={async e => { e.preventDefault(); try { await app.changePassword(password); setPassword(""); setNote(t("已提交密码更改。")); } catch { /* shown in dialog */ } }}><label>{t("更改房间密码")}<div className="input-action"><Input type="password" autoComplete="new-password" value={password} onChange={e => setPassword(e.target.value)} maxLength={128} placeholder={t("留空可移除密码")} /><Button variant="secondary">{t("更新密码")}</Button></div></label></form>
       {note && <p className="form-note" role="status">{note}</p>}
       <div className="management-line"><span><strong>{t("关闭此房间")}</strong><small>{t("所有成员将断开，邀请链接失效。")}</small></span><Button variant="danger" onClick={() => { if (confirmClose) void app.closeRoom().catch(() => {}); else setConfirmClose(true); }}>{confirmClose ? t("确认关闭") : t("关闭房间")}</Button></div></>}
   </div>;
@@ -95,11 +98,11 @@ export function Room({ app, onSettings, onLeave }: { app: MeshChat; onSettings(t
   async function copy() {
     try { const url = await app.inviteLink(); try { await navigator.clipboard.writeText(url); setCopied(true); } catch { setInvite(url); } } catch { /* API displays the error */ }
   }
-  return <main className="main room-view"><div className="room-heading"><h1>{room.name}</h1>
+  return <main className="main room-view" {...motionProps({ motion: "fade", motionDuration: 160 })}><div className="room-heading"><h1>{room.name}</h1>
     <div className="room-actions"><Button variant="secondary" onClick={() => setManage(true)}><Settings2 size={16} />{t("房间设置")}</Button><Button onClick={copy}>{copied ? <Check size={16} /> : <Copy size={16} />}{copied ? t("已复制") : t("复制邀请链接")}</Button></div></div>
     <div className="room-layout"><section className="stage panel"><div className="panel-head"><h2><AudioLines />{t("语音空间")}</h2>
       <div className="voice-status">
-        <span className="room-status"><i className={app.status === "connected" ? "online" : ""} />{t(roomStatusText[app.status])}</span>
+        <StatusDot className="room-status" variant={app.status === "connected" ? "success" : "neutral"}>{t(roomStatusText[app.status])}</StatusDot>
         <span aria-label={t("{count} 人在线，最多 {max} 人", { count: app.members.length, max: room.maxMembers })}>
           <UsersRound size={15} aria-hidden="true" />{app.members.length} / {room.maxMembers}</span>
         {room.locked && <span role="img" aria-label={t("已锁定")} title={t("已锁定")}><LockKeyhole size={14} /></span>}
@@ -107,13 +110,13 @@ export function Room({ app, onSettings, onLeave }: { app: MeshChat; onSettings(t
       <div className="member-grid"><div className="member-tiles">{sorted.map(person => <Participant key={person.participantId} person={person} app={app} owner={person.participantId === room.ownerId} onInspect={() => setSelected(person.participantId)} />)}</div>
       {app.media.relayRequests.map(id => <div key={id} className="relay-request"><p>{t("与 {name} 的直连未成功。允许此连接使用 TURN 中继？", { name: app.members.find(m => m.participantId === id)?.username ?? t("成员") })}</p><Button size="small" onClick={() => mesh?.allowRelay(id)}>{t("允许中继")}</Button><Button size="small" variant="secondary" onClick={() => mesh?.denyRelay(id)}>{t("仅使用直连")}</Button></div>)}</div>
       <div className="voice-controls"><Button size="small" variant="secondary" onClick={() => void app.setMuted(!app.media.muted).catch(() => {})}>{app.media.muted ? <MicOff /> : <Mic />}{app.media.muted ? t("开启麦克风") : t("静音")}</Button><Button size="small" variant="secondary" onClick={() => mesh?.setDeafened(!app.media.deafened)}>{app.media.deafened ? <HeadphoneOff /> : <Headphones />}{app.media.deafened ? t("开启听筒") : t("关闭听筒")}</Button>
-        {pttEnabled && <Button size="small" variant={ptt ? "lime":"secondary"} onKeyDown={e => { if (e.code === "Space" || e.code === "Enter") { e.preventDefault(); mesh?.setPushActive(true); setPtt(true); } }} onKeyUp={() => { mesh?.setPushActive(false); setPtt(false); }} onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); mesh?.setPushActive(true); setPtt(true); }} onLostPointerCapture={() => { mesh?.setPushActive(false); setPtt(false); }} onBlur={() => { mesh?.setPushActive(false); setPtt(false); }}>{ptt ? t("正在发言") : t("按住说话")}</Button>}
+        {pttEnabled && <Button size="small" variant={ptt ? "primary":"secondary"} onKeyDown={e => { if (e.code === "Space" || e.code === "Enter") { e.preventDefault(); mesh?.setPushActive(true); setPtt(true); } }} onKeyUp={() => { mesh?.setPushActive(false); setPtt(false); }} onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); mesh?.setPushActive(true); setPtt(true); }} onLostPointerCapture={() => { mesh?.setPushActive(false); setPtt(false); }} onBlur={() => { mesh?.setPushActive(false); setPtt(false); }}>{ptt ? t("正在发言") : t("按住说话")}</Button>}
         <Button size="icon" variant="ghost" aria-label={t("音频设置")} onClick={() => onSettings("audio")}><Settings2 /></Button>
         <Button size="small" variant="danger" onClick={onLeave}><LogOut />{t("离开房间")}</Button></div>
     </section><ChatPanel app={app} /></div>
     <p className="room-note"><Activity size={15} />{t("点击成员可查看连接诊断或调节音量。")}</p>
     {manage && <Dialog title={t("房间设置")} onClose={() => setManage(false)}><Management app={app} onDone={() => setManage(false)} /></Dialog>}
     {participant && <Dialog title={t("成员详情")} onClose={() => setSelected("")}><Details key={participant.participantId} app={app} person={participant} /></Dialog>}
-    {invite && <Dialog title={t("房间邀请链接")} onClose={() => setInvite("")}><label>{t("复制以下链接")}<input readOnly value={invite} onFocus={e => e.target.select()} /></label></Dialog>}
+    {invite && <Dialog title={t("房间邀请链接")} onClose={() => setInvite("")}><label>{t("复制以下链接")}<Input readOnly value={invite} onFocus={e => e.target.select()} /></label></Dialog>}
   </main>;
 }

@@ -14,6 +14,7 @@ export function MeshArt() {
       canvas.height = Math.round(h * ratio);
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
+      ctx.strokeStyle = getComputedStyle(canvas).getPropertyValue("--k-primary").trim();
       ctx.scale(ratio, ratio);
       const scale = Math.min(w * 0.34, h * 0.365);
       const tau = Math.PI * 2;
@@ -32,7 +33,7 @@ export function MeshArt() {
         for (let j = 0; j < 42; j++) {
           const b = j * tau / 42, p = project(a, b), q = project(a, b + tau / 42);
           const light = Math.max(0.05, Math.min(1, 0.54 + p.depth * 0.33 + 0.17 * Math.sin(a - 1)));
-          ctx.strokeStyle = `rgba(${Math.round(116 + 96 * light)},${Math.round(182 + 65 * light)},${Math.round(74 + 75 * light)},${0.12 + light * 0.82})`;
+          ctx.globalAlpha = 0.12 + light * 0.62;
           ctx.lineWidth = 0.85;
           ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); ctx.stroke();
         }
@@ -40,7 +41,9 @@ export function MeshArt() {
     }
     const observer = new ResizeObserver(draw);
     observer.observe(canvas);
-    return () => observer.disconnect();
+    const theme = new MutationObserver(draw);
+    theme.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-k-style"] });
+    return () => { observer.disconnect(); theme.disconnect(); };
   }, []);
   return <canvas ref={ref} className="mesh-art" aria-hidden="true" />;
 }

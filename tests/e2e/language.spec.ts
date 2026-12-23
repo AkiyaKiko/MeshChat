@@ -7,7 +7,10 @@ test("switches between three languages and localizes room errors", async ({ brow
     await page.goto("/");
     await expect(page.locator("html")).toHaveAttribute("lang", "ja");
     await expect(page.getByRole("heading", { name: "ボイスロビー." })).toBeVisible();
-    await page.getByRole("combobox", { name: "表示言語" }).selectOption("en");
+    const languagePicker = page.getByRole("combobox", { name: "表示言語" });
+    await expect(languagePicker).toHaveClass(/\bk-select\b/);
+    await expect(page.getByRole("link", { name: "Powered by Komponents" })).toHaveAttribute("href", "https://github.com/AkiyaKiko/Komponents");
+    await languagePicker.selectOption("en");
     await page.reload();
     await expect(page.locator("html")).toHaveAttribute("lang", "en");
     await expect(page.getByRole("heading", { name: "Voice lobby." })).toBeVisible();
