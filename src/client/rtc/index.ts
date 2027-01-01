@@ -6,6 +6,7 @@ import type { ComposerSegment } from './chatSegments';
 import { assessQuality, connectionRoute, initialStats, isConnected, limitBitrate, sampleStats } from './diagnostics';
 import type { PreviousSample, QualityHistory } from './diagnostics';
 import { customTurnServer } from './turn';
+import { SCREEN_CHANNEL, ScreenShare } from './screenShare';
 import { logger } from '../state/debug';
 import type { MeshOptions, MeshSettings, PeerGain, PeerStats, Signal } from './types';
 export * from './types';
@@ -42,6 +43,7 @@ export class MeshTransport {
   private username: string;
   private audio: RoomAudio;
   private chat: RoomChat;
+  private screen: ScreenShare;
   private closed = false;
   private capturing?: Promise<void>;
   private levelTimer: number;
@@ -66,6 +68,7 @@ export class MeshTransport {
     }, () => { void this.syncMicrophoneTrack().catch(error => this.report(error)); });
     this.audio.captionSelfId = options.selfId;
     this.chat = new RoomChat(options.roomId, options.selfId, () => this.publish(), options.onError, options.onMessage);
+    this.screen = new ScreenShare(() => this.settings, () => this.publish());
     this.chat.shareHistory = this.settings.shareHistory;
     this.chat.historyBudgetMB = this.settings.historyBudgetMB;
     this.chat.historyMessageLimit = this.settings.historyMessageLimit;
@@ -84,6 +87,7 @@ export class MeshTransport {
         const estimates = connected.map(p => this.chat.peerBandwidth?.(p.id))
           .filter((value): value is number => value !== undefined && Number.isFinite(value) && value > 0);
         this.chat.localBandwidth = estimates.length ? Math.min(...estimates) : undefined;
+        this.screen.measure(this.chat.localBandwidth);
         this.chat.publishBandwidth();
         this.publish();
       });
@@ -100,6 +104,7 @@ export class MeshTransport {
       selfSpeaking: this.audio.selfSpeaking, audio: this.audio.diagnostics,
       deafened: this.audio.deafened, relayRequests: [...this.peers.values()].filter(p => p.prompt).map(p => p.id),
       meshKbps: this.chat.meshBandwidth,
+      screens: this.screen.snapshot,
     });
   }
   private meter() {
@@ -125,7 +130,7 @@ export class MeshTransport {
     p.polling = true;
     try {
       const baseline = p.sample;
-      const stats = await sampleStats(p.pc, periodic ? baseline : {});
+      const stats = await sampleStats(p.pc, periodic ? baseline : {}, p.audio);
       if (!this.active(p) || baseline !== p.sample) return;
       if (periodic) {
         const before = p.quality.quality;
@@ -156,6 +161,9 @@ export class MeshTransport {
   sendImage(image: PreparedImage, signal?: AbortSignal) { return this.chat.sendImage(image, this.username, signal); }
   sendRich(parts: readonly ComposerSegment[], signal?: AbortSignal) { return this.chat.sendRich(parts, this.username, signal); }
   imageBlob(id: string) { return this.chat.imageBlob(id); }
+  startScreenShare() { return this.screen.start(); }
+  stopScreenShare() { this.screen.stop(); }
+  watchScreens(ids: string[]) { this.screen.setViewers(ids); }
   startMicrophone(): Promise<void> {
     if (this.audio.ready || this.closed) return Promise.resolve();
     this.capturing ??= this.audio.capture().then(() => this.syncMicrophoneTrack()).finally(() => { this.capturing = undefined; });
@@ -177,6 +185,9 @@ export class MeshTransport {
     const relayChanged = old.turnUrl !== settings.turnUrl ||
       old.turnUsername !== settings.turnUsername || old.turnPassword !== settings.turnPassword;
     this.settings = settings;
+    if (old.screenMode !== settings.screenMode || old.screenResolution !== settings.screenResolution ||
+      old.screenFps !== settings.screenFps || old.screenBitrateKbps !== settings.screenBitrateKbps ||
+      old.screenQuality !== settings.screenQuality || old.screenAudio !== settings.screenAudio) this.screen.configure();
     this.chat.shareHistory = settings.shareHistory;
     this.chat.historyBudgetMB = settings.historyBudgetMB;
     this.chat.historyMessageLimit = settings.historyMessageLimit;
@@ -242,17 +253,23 @@ export class MeshTransport {
       quality: { quality: 'unknown', weak: 0, normal: 0 },
       requestSent: false, requestReceived: false, prompt: false, authorized: false, declined: false, lastAttempt: 0 };
     this.peers.set(id, p);
+    this.screen.addPeer(id, pc, !p.polite);
     pc.onicecandidate = ({ candidate }) => {
       if (candidate && this.active(p) && (p.authorized || !isRelayCandidate(candidate.candidate))) {
         this.options.sendSignal(id, { candidate: candidate.toJSON() });
       }
     };
-    pc.ontrack = ({ track }) => {
-      if (track.kind === 'audio' && this.active(p)) this.audio.attach(id, track);
+    pc.ontrack = ({ track, transceiver }) => {
+      if (!this.active(p)) return;
+      const slots = pc.getTransceivers();
+      const microphone = slots.find(slot => slot.receiver.track.kind === 'audio');
+      if (transceiver === microphone) this.audio.attach(id, track);
+      else this.screen.receiveTrack(id, transceiver.receiver, track);
     };
     const bind = (channel: RTCDataChannel) => {
       if (!this.active(p)) { channel.close(); return; }
       if (channel.label === FILE_CHANNEL) this.chat.bindFiles(id, channel, () => pc.sctp?.maxMessageSize);
+      else if (channel.label === SCREEN_CHANNEL) this.screen.bind(id, channel);
       else this.chat.bind(id, channel);
     };
     pc.ondatachannel = ({ channel }) => bind(channel);
@@ -270,6 +287,7 @@ export class MeshTransport {
       this.preferOpus(p.audio);
       bind(pc.createDataChannel('meshchat-chat', { ordered: true }));
       bind(pc.createDataChannel(FILE_CHANNEL, { ordered: true }));
+      bind(pc.createDataChannel(SCREEN_CHANNEL, { ordered: true }));
       void this.applyBitrate(p);
     }
     this.schedule(p, 15000);
@@ -300,6 +318,7 @@ export class MeshTransport {
         await pc.setRemoteDescription({ type: desc.type, sdp });
         if (!this.active(p)) return;
         if (offer) {
+          this.screen.prepareAnswer(from);
           p.audio = pc.getTransceivers().find(t => t.receiver.track.kind === 'audio');
           if (p.audio) {
             p.audio.direction = 'sendrecv';
@@ -309,6 +328,7 @@ export class MeshTransport {
           await pc.setLocalDescription();
           if (this.active(p) && pc.localDescription) this.options.sendSignal(from, { description: pc.localDescription.toJSON() });
         }
+        this.screen.negotiated(from);
         for (const c of p.pendingCandidates.splice(0)) await this.addIce(p, c);
       } else if (signal.candidate && !p.ignoreOffer) {
         if (p.pc.remoteDescription) await this.addIce(p, signal.candidate);
@@ -478,6 +498,7 @@ export class MeshTransport {
     p.pc.ontrack = p.pc.onicecandidate = p.pc.onnegotiationneeded = p.pc.ondatachannel = null;
     p.pc.onconnectionstatechange = p.pc.oniceconnectionstatechange = null;
     this.chat.remove(id);
+    this.screen.remove(id);
     p.pc.close();
     logger.info('webrtc', 'Peer connection closed');
     this.audio.detach(id);
@@ -489,6 +510,7 @@ export class MeshTransport {
     clearInterval(this.statsTimer);
     window.removeEventListener('online', this.reconnect);
     for (const cancel of this.probes) cancel();
+    this.screen.close();
     for (const id of this.peers.keys()) this.remove(id);
     this.chat.close();
     this.audio.close(withLeaveSound);

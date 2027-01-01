@@ -34,6 +34,7 @@ test("recent rooms check statuses, refresh stale failures and remove just one en
 test("settings history and tab dimensions stay stable while debug logs remain local", async ({ page }) => {
   await page.goto("/settings");
   const sections = page.getByRole("navigation", { name: "设置分类" });
+  await expect(sections).toBeVisible();
   const geometry = () => sections.getByRole("button").evaluateAll(buttons =>
     buttons.map(button => { const { x, y, width, height } = button.getBoundingClientRect(); return [x, y, width, height]; }));
   const wide = await geometry();

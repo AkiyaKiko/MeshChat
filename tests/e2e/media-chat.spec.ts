@@ -434,12 +434,14 @@ test("sidebar shortcuts and live Opus caps preserve peers and Enhanced processin
       peers: RTCPeerConnection[]; contexts: number; worklets: number; capture: number; restarts: number;
     } }).rateEvidence;
     const tracks = peers.map(peer => peer.getSenders().find(sender => sender.track?.kind === "audio"));
-    return { ...counts, peers: peers.length, caps: tracks.map(sender => sender?.getParameters().encodings[0]?.maxBitrate),
-      enabled: tracks[0]?.track?.enabled };
+    return {
+      lifecycle: { ...counts, peers: peers.length, enabled: tracks[0]?.track?.enabled },
+      caps: tracks.map(sender => sender?.getParameters().encodings[0]?.maxBitrate),
+    };
   });
   try {
     await expect(alice.getByText("已连接 1 人", { exact: true })).toBeVisible();
-    await expect.poll(async () => (await sample()).enabled).toBe(true);
+    await expect.poll(async () => (await sample()).lifecycle.enabled).toBe(true);
     await alice.getByRole("button", { name: "语音大厅", exact: true }).click();
     const card = alice.getByRole("region", { name: "当前房间" });
     const controls = card.getByRole("button");
@@ -449,16 +451,16 @@ test("sidebar shortcuts and live Opus caps preserve peers and Enhanced processin
     await expect(card.getByRole("tooltip", { name: "返回当前房间" })).toBeVisible();
     await card.getByRole("button", { name: "静音麦克风" }).click();
     await expect(card.getByRole("button", { name: "开启麦克风" })).toHaveAttribute("aria-pressed", "true");
-    expect((await sample()).enabled).toBe(false);
+    expect((await sample()).lifecycle.enabled).toBe(false);
     await card.getByRole("button", { name: "静音扬声器" }).click();
     await expect(card.getByRole("button", { name: "恢复扬声器" })).toHaveAttribute("aria-pressed", "true");
-    expect((await sample()).enabled).toBe(false);
+    expect((await sample()).lifecycle.enabled).toBe(false);
     await card.getByRole("button", { name: "恢复扬声器" }).click();
     await expect(card.getByRole("button", { name: "静音扬声器" })).toHaveAttribute("aria-pressed", "false");
     await card.getByRole("button", { name: "开启麦克风" }).click();
-    await expect.poll(async () => (await sample()).enabled).toBe(true);
+    await expect.poll(async () => (await sample()).lifecycle.enabled).toBe(true);
     await card.getByRole("button", { name: "返回当前房间" }).click();
-    const beforeGain = await sample();
+    const beforeGain = (await sample()).lifecycle;
     await alice.getByRole("button", { name: "成员详情 Bob" }).click();
     const gain = alice.getByRole("combobox", { name: "成员增益" });
     await expect(gain).toHaveValue("inherit");
@@ -470,13 +472,13 @@ test("sidebar shortcuts and live Opus caps preserve peers and Enhanced processin
     await expect(memberVolume).toHaveCount(0);
     await gain.selectOption("inherit");
     await alice.getByRole("button", { name: "关闭弹窗" }).click();
-    expect(await sample()).toEqual(beforeGain);
+    expect((await sample()).lifecycle).toEqual(beforeGain);
     await alice.getByRole("button", { name: "音频设置" }).click();
     await alice.getByRole("combobox", { name: "输入音量" }).selectOption("auto");
     await alice.getByRole("slider", { name: /输出音量/ }).press("End");
     await alice.getByRole("button", { name: "保存设置" }).click();
     await expect(alice.getByText("设置已保存。", { exact: true })).toBeVisible();
-    expect(await sample()).toEqual(beforeGain);
+    expect((await sample()).lifecycle).toEqual(beforeGain);
     const slider = alice.getByRole("slider", { name: "最大音频码率上限" });
     await expect(slider).toHaveValue("32");
     await alice.getByRole("combobox", { name: "语音码率" }).selectOption("manual");
@@ -485,7 +487,7 @@ test("sidebar shortcuts and live Opus caps preserve peers and Enhanced processin
     await alice.getByLabel("音频处理模式").selectOption("enhanced");
     await expect(alice.getByText("增强降噪已运行")).toBeVisible({ timeout: 18000 });
     const enhanced = await sample();
-    expect(enhanced).toMatchObject({ worklets: 1, contexts: 1, peers: 1, caps: [8000] });
+    expect(enhanced).toMatchObject({ lifecycle: { worklets: 1, contexts: 1, peers: 1 }, caps: [8000] });
     await slider.press("End");
     await expect.poll(async () => (await sample()).caps, { timeout: 1800 }).toEqual([128000]);
     expect(await sample()).toEqual({ ...enhanced, caps: [128000] });

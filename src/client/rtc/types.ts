@@ -36,6 +36,10 @@ export interface AudioDiagnostics {
 
 export type GainMode = 'auto' | 'manual';
 export type PeerGain = number | 'auto';
+export const screenResolutions = [480, 720, 1080, 1440, 2160] as const;
+export const screenFrameRates = [5, 10, 15, 24, 30, 60] as const;
+export const screenBitrate = { min: 200, max: 8000, initial: 2400 } as const;
+export type ScreenQuality = 'detail' | 'balanced' | 'motion';
 
 export interface MeshSettings {
   inputDevice: string;
@@ -68,6 +72,12 @@ export interface MeshSettings {
   historyMessageLimit: number;
   showNetworkRates: boolean;
   networkIntervalMs: number;
+  screenMode: BitrateMode;
+  screenResolution: typeof screenResolutions[number];
+  screenFps: typeof screenFrameRates[number];
+  screenBitrateKbps: number;
+  screenQuality: ScreenQuality;
+  screenAudio: boolean;
   asrLang: AsrLang;
   asrThreads: AsrThreads;
 }
@@ -84,6 +94,8 @@ export const defaultSettings: MeshSettings = {
   relayPolicy: 'ask', turnUrl: '',
   turnUsername: '', turnPassword: '', shareHistory: true, historyBudgetMB: -1, historyMessageLimit: 100,
   showNetworkRates: true, networkIntervalMs: 3000,
+  screenMode: 'adaptive', screenResolution: 1080, screenFps: 15,
+  screenBitrateKbps: screenBitrate.initial, screenQuality: 'detail', screenAudio: false,
   asrLang: 'zh-Hans', asrThreads: 'single',
 };
 
@@ -155,6 +167,7 @@ export interface MeshSnapshot {
   relayRequests: string[];
   syncing: boolean;
   meshKbps?: number;
+  screens?: { local: MediaStream | null; remote: Readonly<Record<string, MediaStream>> };
 }
 
 export const emptySnapshot: MeshSnapshot = {

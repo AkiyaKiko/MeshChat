@@ -159,6 +159,20 @@ it('locally prioritizes speakers in stable order and respects self mute', () => 
 })
 
 describe('ICE diagnostics', () => {
+  it('measures microphone RTP even when idle screen audio appears first in the report', async () => {
+    const rows = (timestamp: number, bytesSent: number) => new Map([
+      ['screen', { id: 'screen', type: 'outbound-rtp', kind: 'audio', mid: '3', timestamp, bytesSent: 0 }],
+      ['mic', { id: 'mic', type: 'outbound-rtp', kind: 'audio', mid: '0', timestamp, bytesSent }],
+    ]);
+    let report = rows(1000, 100);
+    const pc = { connectionState: 'connected', iceConnectionState: 'completed', getStats: async () => report };
+    const microphone = { mid: '0' } as RTCRtpTransceiver;
+    const previous = {};
+    await sampleStats(pc as unknown as RTCPeerConnection, previous, microphone);
+    report = rows(2000, 4100);
+    expect(await sampleStats(pc as unknown as RTCPeerConnection, previous, microphone)).toMatchObject({ bitrateKbps: 32 });
+  });
+
   it.each([
     ['host', 'relay', '::1', 'TURN Relay'],
     ['host', 'srflx', '2001:db8::1', 'IPv6 Direct'],

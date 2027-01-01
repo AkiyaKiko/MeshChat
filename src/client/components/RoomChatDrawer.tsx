@@ -5,11 +5,12 @@ import { useI18n } from '../i18n'
 const dragSlop = 7
 const snapDistance = 44
 
-export function RoomChatDrawer({ compact, open, setOpen, children }: {
+export function RoomChatDrawer({ compact, open, setOpen, children, screen = false }: {
   compact: boolean
   open: boolean
   setOpen(open: boolean): void
   children: ReactNode
+  screen?: boolean
 }) {
   const { t } = useI18n()
   const panelId = useId()
@@ -20,6 +21,9 @@ export function RoomChatDrawer({ compact, open, setOpen, children }: {
   const suppressClick = useRef(false)
   const [offset, setOffset] = useState<number | null>(null)
   const [animated, setAnimated] = useState(false)
+  const drawer = compact || screen
+  const direction = screen ? -1 : 1
+  const className = screen ? 'room-screen' : 'room-chat'
 
   useEffect(() => {
     const viewport = window.visualViewport
@@ -53,7 +57,7 @@ export function RoomChatDrawer({ compact, open, setOpen, children }: {
   function move(event: PointerEvent<HTMLButtonElement>) {
     const drag = gesture.current
     if (!drag || drag.pointer !== event.pointerId) return
-    const dy = event.clientY - drag.origin
+    const dy = (event.clientY - drag.origin) * direction
     if (Math.abs(dy) < dragSlop && !suppressClick.current) return
     suppressClick.current = true
     setOffset(Math.max(0, Math.min(drag.travel, (open ? 0 : drag.travel) + dy)))
@@ -65,7 +69,7 @@ export function RoomChatDrawer({ compact, open, setOpen, children }: {
     gesture.current = null
     setOffset(null)
     if (event.type !== 'pointerup') return
-    const dy = event.clientY - drag.origin
+    const dy = (event.clientY - drag.origin) * direction
     if (Math.abs(dy) >= snapDistance) {
       suppressClick.current = true
       setAnimated(true)
@@ -73,18 +77,18 @@ export function RoomChatDrawer({ compact, open, setOpen, children }: {
     }
   }
 
-  return <div className="room-chat-layer" ref={layer} onKeyDown={event => {
-    if (!compact || !open || event.key !== 'Escape' || event.defaultPrevented || document.querySelector('dialog[open]')) return
+  return <div className={className + '-layer'} ref={layer} onKeyDown={event => {
+    if (!drawer || !open || event.key !== 'Escape' || event.defaultPrevented || document.fullscreenElement || document.querySelector('dialog[open]')) return
     event.preventDefault()
     setAnimated(true)
     setOpen(false)
     handle.current?.focus()
   }}>
-    <div className="room-chat-sheet" ref={sheet} data-open={open} data-animated={animated} data-dragging={compact && offset !== null}
-      style={compact && offset !== null ? { transform: `translateY(${offset}px)` } : undefined}>
-      <button type="button" className="room-chat-handle" ref={handle}
+    <div className={className + '-sheet'} ref={sheet} data-open={open} data-animated={animated} data-dragging={drawer && offset !== null}
+      style={drawer && offset !== null ? { transform: `translateY(${offset * direction}px)` } : undefined}>
+      <button type="button" className={className + '-handle'} ref={handle}
         aria-expanded={open} aria-controls={panelId}
-        aria-label={t(open ? '收起聊天抽屉' : '展开聊天抽屉')}
+        aria-label={t(screen ? open ? '收起屏幕共享抽屉' : '展开屏幕共享抽屉' : open ? '收起聊天抽屉' : '展开聊天抽屉')}
         onPointerDown={begin} onPointerMove={move} onPointerUp={end} onPointerCancel={end} onLostPointerCapture={end}
         onClick={event => {
           if (event.detail === 0 || !suppressClick.current) {
@@ -94,9 +98,9 @@ export function RoomChatDrawer({ compact, open, setOpen, children }: {
           suppressClick.current = false
         }}>
         <span className="room-chat-grip" aria-hidden="true" />
-        <span className="room-chat-handle-label">{open ? <ChevronDown size={16} /> : <ChevronUp size={16} />}{t('聊天和字幕')}</span>
+        <span className="room-chat-handle-label">{open !== screen ? <ChevronDown size={16} /> : <ChevronUp size={16} />}{t(screen ? '屏幕共享' : '聊天和字幕')}</span>
       </button>
-      <div id={panelId} className="room-chat-content" inert={compact && !open} aria-hidden={compact && !open ? true : undefined}>
+      <div id={panelId} className={className + '-content'} inert={drawer && !open} aria-hidden={drawer && !open ? true : undefined}>
         {children}
       </div>
     </div>

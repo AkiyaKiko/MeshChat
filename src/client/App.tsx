@@ -10,7 +10,6 @@ import { rememberRecent } from "./state/recentRooms";
 import { Lobby, Footer } from "./components/Lobby";
 import { Admission } from "./components/Admission";
 import { Dialog } from "./components/Dialog";
-import { Settings } from "./components/Settings";
 import { ThemeToggle } from "./components/ThemeToggle";
 import { LanguagePicker } from "./components/LanguagePicker";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
@@ -23,6 +22,7 @@ import { Button } from "./components/ui/Button";
 import "./App.css";
 
 const Room = lazy(() => import("./components/Room").then(module => ({ default: module.Room })));
+const Settings = lazy(() => import("./components/Settings").then(module => ({ default: module.Settings })));
 type AdmissionIntent = { type: "create" } | { type: "join"; id: string };
 type Confirmation = { roomId: string; roomName: string; target?: string; action?: () => Promise<string> };
 
@@ -155,7 +155,9 @@ function App() {
           <DebugControls enabled={app.settings.debugMode} /><LanguagePicker /><ThemeToggle /></div>
       </div>
       {!online && <p className="offline-note" role="status">{t("当前处于离线状态。加入房间和通话需要网络。")}</p>}
-      {tab ? <Settings app={app} tab={tab} onTab={onSettings} /> :
+      {tab ? <Suspense fallback={<main className="main"><p role="status">{t("正在加载设置…")}</p></main>}>
+        <Settings app={app} tab={tab} onTab={onSettings} />
+      </Suspense> :
         shownRoom ? <Suspense fallback={<main className="main room-view"><p role="status">{t("正在加载房间…")}</p></main>}>
           <Room key={shownRoom.id} app={app} onSettings={onSettings} onLeave={leave} compact={compactRoom}
             chatCaptions={app.captionsEnabled && captionDock?.roomId === shownRoom.id && captionDock.visible}

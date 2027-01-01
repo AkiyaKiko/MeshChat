@@ -9,6 +9,7 @@ import { qualityName, roomStatusText, routeName, rtcStateName } from "./connecti
 import { isMemberSpeaking, speakingFirst } from './memberDisplay';
 import { ChatPanel } from './ChatPanel';
 import { RoomChatDrawer } from './RoomChatDrawer';
+import { RoomScreen } from './RoomScreen';
 import { formatNetworkRate } from '../rtc/diagnostics';
 
 function Participant({ person, app, owner, onInspect }: { person: Member; app: MeshChat; owner: boolean; onInspect(): void }) {
@@ -129,6 +130,7 @@ export function Room({ app, onSettings, onLeave, compact, chatCaptions, showChat
         <span aria-label={t("{count} 人在线，最多 {max} 人", { count: app.members.length, max: room.maxMembers })}>
           <UsersRound size={15} aria-hidden="true" />{app.members.length} / {room.maxMembers}</span>
         {room.locked && <span role="img" aria-label={t("已锁定")} title={t("已锁定")}><LockKeyhole size={14} /></span>}
+        <RoomScreen app={app} onSettings={() => onSettings("screen")} />
       </div></div>
       <div className="member-grid"><div className="member-tiles">{sorted.map(person => <Participant key={person.participantId} person={person} app={app} owner={person.participantId === room.ownerId} onInspect={() => setSelected(person.participantId)} />)}</div>
       {app.media.relayRequests.map(id => <div key={id} className="relay-request"><p>{t("与 {name} 的直连未成功。允许此连接使用 TURN 中继？", { name: app.members.find(m => m.participantId === id)?.username ?? t("成员") })}</p><Button size="small" onClick={() => mesh?.allowRelay(id)}>{t("允许中继")}</Button><Button size="small" variant="secondary" onClick={() => mesh?.denyRelay(id)}>{t("仅使用直连")}</Button></div>)}</div>

@@ -1,8 +1,8 @@
 import { useI18n } from "../i18n";
 import { useEffect, useRef, useState } from "react";
-import { AudioLines, Bell, Bug, Captions, Network, ShieldCheck } from "lucide-react";
+import { AudioLines, Bell, Bug, Captions, MonitorUp, Network, ShieldCheck } from "lucide-react";
 import type { MeshChat } from "../state/useMeshChat";
-import { bitrateRange, type AsrLang, type AsrThreads, type AudioProcessingMode, type BitrateMode, type MeshSettings } from "../rtc/types";
+import { bitrateRange, screenBitrate, screenFrameRates, screenResolutions, type AsrLang, type AsrThreads, type AudioProcessingMode, type BitrateMode, type MeshSettings } from "../rtc/types";
 import { asrLangNames, downloadModel, speechModel } from "../rtc/asrModels";
 import { customTurnServer } from "../rtc/turn";
 import { desktopPermission, requestDesktopPermission } from "../state/notifications";
@@ -118,7 +118,7 @@ export function Settings({ app, tab, onTab }: { app: MeshChat; tab: SettingsTab;
   const deviceOptions = (kind: MediaDeviceKind) => devices.filter(d => d.kind === kind && d.deviceId && d.deviceId !== "default").map((d, i) => <option value={d.deviceId} key={d.deviceId}>{d.label || t("设备 {count}", { count: i + 1 })}</option>);
   return <main className="main settings-page">
     <header className="page-heading"><h1>{t("设置")}</h1></header>
-    <nav className="settings-tabs" aria-label={t("设置分类")}>{([["audio",t("音频"),AudioLines],["captions",t("字幕"),Captions],["network",t("网络"),Network],["notifications",t("通知"),Bell],["privacy",t("隐私"),ShieldCheck],["debug",t("调试"),Bug]] as const).map(([id,label,Icon]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => { onTab(id); setFeedback(""); }}><Icon size={16} /><span>{label}</span></button>)}</nav>
+    <nav className="settings-tabs" aria-label={t("设置分类")}>{([["audio",t("音频"),AudioLines],["captions",t("字幕"),Captions],["screen",t("屏幕共享"),MonitorUp],["network",t("网络"),Network],["notifications",t("通知"),Bell],["privacy",t("隐私"),ShieldCheck],["debug",t("调试"),Bug]] as const).map(([id,label,Icon]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => { onTab(id); setFeedback(""); }}><Icon size={16} /><span>{label}</span></button>)}</nav>
     <form className="form-stack settings-panel" onSubmit={async e => { e.preventDefault(); if (!validateTurn()) { onTab("network"); return; } setWorking(true); try { await app.updateSettings(draft); pushToast({ type: "success", title: t("设置已保存。") }); } catch { /* RoomClient reports the error globally. */ } finally { if (mounted.current) setWorking(false); } }}>
       {tab === "audio" && <>
         <div className="field-pair"><label>{t("麦克风")}<select value={draft.inputDevice} onChange={e => edit("inputDevice", e.target.value)}><option value="">{t("系统默认")}</option>{deviceOptions("audioinput")}</select></label>
@@ -171,6 +171,30 @@ export function Settings({ app, tab, onTab }: { app: MeshChat; tab: SettingsTab;
           <CaptionMicrophoneTest key={JSON.stringify([draft.asrLang, draft.asrThreads, draft.inputDevice, draft.inputGainMode, draft.inputVolume, draft.audioProcessingMode])} options={draft} />
         </div>
         <CaptionHistorySettings />
+      </>}
+      {tab === "screen" && <>
+        <div className="field-pair">
+          <label>{t("共享上传模式")}<select value={draft.screenMode} onChange={e => edit("screenMode", e.currentTarget.value as MeshSettings["screenMode"])}>
+            <option value="adaptive">{t("按上传带宽自动调整")}</option><option value="manual">{t("手动")}</option>
+          </select></label>
+          <label>{t("画面质量偏好")}<select value={draft.screenQuality} onChange={e => edit("screenQuality", e.currentTarget.value as MeshSettings["screenQuality"])}>
+            <option value="detail">{t("文字与细节优先")}</option><option value="balanced">{t("均衡")}</option><option value="motion">{t("流畅度优先")}</option>
+          </select></label>
+        </div>
+        <div className="field-pair">
+          <label>{t("共享最高分辨率")}<select value={draft.screenResolution} onChange={e => edit("screenResolution", Number(e.target.value) as MeshSettings["screenResolution"])}>
+            {screenResolutions.map(value => <option key={value} value={value}>{value}p</option>)}
+          </select></label>
+          <label>{t("共享最高帧率")}<select value={draft.screenFps} onChange={e => edit("screenFps", Number(e.target.value) as MeshSettings["screenFps"])}>
+            {screenFrameRates.map(value => <option key={value} value={value}>{value} fps</option>)}
+          </select></label>
+        </div>
+        <label className="range-row"><span>{t("每位观看者的共享视频码率上限")}<small>{draft.screenBitrateKbps} Kbps</small></span>
+          <input type="range" min={screenBitrate.min} max={screenBitrate.max} step={100} value={draft.screenBitrateKbps}
+            onChange={e => edit("screenBitrateKbps", e.currentTarget.valueAsNumber)} /></label>
+        <Toggle label={t("共享桌面音频")} checked={draft.screenAudio} change={value => edit("screenAudio", value)} />
+        <p className="form-note">{t("桌面音频取决于浏览器和捕捉来源。开启后，请在下次启动共享时选择支持音频的来源。")}</p>
+        <p className="form-note">{t("每位观看者都会占用一份上行带宽。建议房间人数控制在 5 人以内。")}</p>
       </>}
       {tab === "network" && <>
         <Toggle label={t("在底部显示实时上下行")} checked={draft.showNetworkRates} change={value => edit("showNetworkRates", value)} />

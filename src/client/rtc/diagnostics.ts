@@ -32,6 +32,7 @@ export function isConnected({ connectionState, iceState }: Pick<PeerStats, 'conn
 
 interface Stat {
   id: string; type: string; timestamp: number; selectedCandidatePairId?: string;
+  mid?: string;
   selected?: boolean; nominated?: boolean; state?: string;
   localCandidateId?: string; remoteCandidateId?: string; candidateType?: string;
   address?: string; ip?: string; protocol?: string; currentRoundTripTime?: number;
@@ -54,7 +55,7 @@ export function connectionRoute(pc: RTCPeerConnection, selected?: PeerStats['rou
   if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') return selected ?? 'Unknown';
   return 'Connecting';
 }
-export async function sampleStats(pc: RTCPeerConnection, previous: PreviousSample): Promise<PeerStats> {
+export async function sampleStats(pc: RTCPeerConnection, previous: PreviousSample, microphone?: RTCRtpTransceiver): Promise<PeerStats> {
   const result = await pc.getStats();
   const rows: Stat[] = [];
   result.forEach(stat => rows.push(stat));
@@ -71,8 +72,16 @@ export async function sampleStats(pc: RTCPeerConnection, previous: PreviousSampl
   const audio = rows.filter(s => (s.kind ?? s.mediaType) === 'audio');
   const reportedAddresses = new Set(rows.filter(s => s.type === 'local-candidate')
     .map(s => s.address ?? s.ip).filter(address => family(address)));
-  const sending = audio.find(s => s.type === 'outbound-rtp');
-  const receiving = audio.find(s => s.type === 'inbound-rtp');
+  async function microphoneStats(type: 'outbound-rtp' | 'inbound-rtp') {
+    const streams = audio.filter(stat => stat.type === type);
+    if (!microphone) return streams[0];
+    const matching = streams.find(stat => stat.mid !== undefined && stat.mid === microphone.mid);
+    if (matching || streams.every(stat => stat.mid !== undefined)) return matching;
+    const endpoint = type === 'outbound-rtp' ? microphone.sender : microphone.receiver;
+    const report = await endpoint.getStats();
+    return Array.from(report.values()).find((stat: Stat) => stat.type === type && (stat.kind ?? stat.mediaType) === 'audio') as Stat | undefined;
+  }
+  const [sending, receiving] = await Promise.all([microphoneStats('outbound-rtp'), microphoneStats('inbound-rtp')]);
   const stats: PeerStats = {
     ...initialStats(pc), route: connectionRoute(pc, route),
     localType: local?.candidateType, remoteType: remote?.candidateType, protocol: local?.protocol ?? remote?.protocol,

@@ -1,5 +1,5 @@
 import * as z from 'zod/mini'
-import { defaultSettings, normalizeBitrate, type MeshSettings } from '../rtc/types'
+import { defaultSettings, normalizeBitrate, screenBitrate, screenFrameRates, screenResolutions, type MeshSettings } from '../rtc/types'
 import { membershipSchema, type Membership } from './protocol'
 
 const membershipKey = (roomId: string) => 'meshchat.member.' + roomId
@@ -50,6 +50,12 @@ const persistedSettings = z.partial(z.object({
   historyMessageLimit: z.catch(z.int().check(z.minimum(0), z.maximum(100)), 100),
   showNetworkRates: z.catch(z.boolean(), true),
   networkIntervalMs: z.catch(z.int().check(z.minimum(500), z.maximum(30000)), 3000),
+  screenMode: z.catch(z.enum(['adaptive', 'manual']), defaultSettings.screenMode),
+  screenResolution: z.catch(z.literal(screenResolutions), defaultSettings.screenResolution),
+  screenFps: z.catch(z.literal(screenFrameRates), defaultSettings.screenFps),
+  screenBitrateKbps: z.catch(z.int().check(z.minimum(screenBitrate.min), z.maximum(screenBitrate.max)), screenBitrate.initial),
+  screenQuality: z.catch(z.enum(['detail', 'balanced', 'motion']), defaultSettings.screenQuality),
+  screenAudio: z.catch(z.boolean(), false),
   audioProcessingMode: z.catch(z.enum(['standard', 'enhanced']), 'standard'),
   noiseGateMode: z.catch(z.enum(['off', 'auto', 'manual']), 'off'),
   noiseGateThresholdDbfs: z.catch(z.int().check(z.minimum(-60), z.maximum(-25)), -48),
