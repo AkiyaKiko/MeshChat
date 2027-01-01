@@ -1,7 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig, normalizePath, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
-import tailwindcss from "@tailwindcss/vite";
 import { cloudflare } from "@cloudflare/vite-plugin";
 import { VitePWA } from "vite-plugin-pwa";
 
@@ -45,8 +44,7 @@ function zodAnnotationComments(): Plugin {
 }
 
 export default defineConfig({
-	resolve: { alias: { "@": fileURLToPath(new URL("./src/client", import.meta.url)) } },
-	plugins: [rnnoiseWorklet(), zodAnnotationComments(), tailwindcss(), react(), cloudflare(), VitePWA({
+	plugins: [rnnoiseWorklet(), zodAnnotationComments(), react(), cloudflare(), VitePWA({
 		outDir: "dist/client",
 		manifest: false,
 		injectRegister: null,

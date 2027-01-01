@@ -6,7 +6,6 @@ import type { ImageAttachment, ImagePresentation, ImageTransfer } from '../rtc/t
 import { BlobImage } from './BlobImage'
 import { MemeEditor, type MemeSource } from './MemeEditor'
 import { Button } from './ui/Button'
-import { Progress } from './komponents/progress'
 import { IconAction } from './ui/IconAction'
 import { Dialog } from './Dialog'
 
@@ -20,7 +19,7 @@ function SaveImage({ blob, name }: { blob: Blob; name: string }) {
     link.href = url
     return () => { link.removeAttribute('href'); URL.revokeObjectURL(url) }
   }, [blob])
-  return <Button asChild variant="secondary"><a ref={ref} download={name}><Download size={16} />{t('保存图片')}</a></Button>
+  return <a className="button btn-secondary" ref={ref} download={name}><Download size={16} />{t('保存图片')}</a>
 }
 
 export function ChatImage({ image, username, status, blob, presentation = 'block', canSaveMeme }: {
@@ -37,8 +36,7 @@ export function ChatImage({ image, username, status, blob, presentation = 'block
   const issues = { closed: '文件通道已关闭。', timeout: '图片传输超时。', invalid: '图片校验失败或文件已从缓存移除。', busy: '文件传输队列已满。' } as const
   const alt = t('来自 {name} 的图片', { name: username })
   const save = () => { if (blob) setMeme({ blob, fileName: image.fileName }) }
-  const Container = presentation === 'inline' ? 'span' : 'div'
-  return <Container className={'chat-image chat-image-' + presentation}>
+  return <span className={'chat-image chat-image-' + presentation}>
     {blob && <span className="image-actions">
       <button className="image-preview" type="button" aria-label={t('预览图片：{name}', { name: image.fileName })} onClick={() => setExpanded(true)}>
         <BlobImage blob={blob} alt={alt} width={image.width} height={image.height} loading="lazy" />
@@ -48,11 +46,8 @@ export function ChatImage({ image, username, status, blob, presentation = 'block
     {presentation === 'block' && <span className="image-caption"><span>{image.fileName}</span><span>{size}</span></span>}
     {status && <span className={'image-transfer image-' + status.state}>
       {t(stateNames[status.state])}{status.issue && <> · {t(issues[status.issue])}</>}
+      {status.progress !== undefined && <progress max={1} value={status.progress} aria-label={t(stateNames[status.state])} />}
     </span>}
-    {status?.progress !== undefined && (presentation === 'inline'
-      ? <progress max={1} value={status.progress} aria-label={t(stateNames[status.state])} />
-      : <Progress className="image-progress" max={1} value={status.progress} thickness={4}
-        aria-label={t(stateNames[status.state])} />)}
     {expanded && blob && createPortal(<Dialog title={t('图片预览')} onClose={() => setExpanded(false)} wide>
       <div className="image-lightbox form-stack">
         <BlobImage blob={blob} alt={alt} width={image.width} height={image.height} />
@@ -63,5 +58,5 @@ export function ChatImage({ image, username, status, blob, presentation = 'block
       </div>
     </Dialog>, document.body)}
     {meme && blob && createPortal(<MemeEditor source={meme} close={() => setMeme(undefined)} />, document.body)}
-  </Container>
+  </span>
 }

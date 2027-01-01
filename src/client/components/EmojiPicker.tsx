@@ -1,5 +1,3 @@
-import { Input } from './komponents/input'
-import { motionProps } from '../lib/komponents-motion'
 import { useEffect, useEffectEvent, useId, useRef, useState, type KeyboardEvent } from 'react'
 import { Clock, Pencil, Plus, Settings2, Smile, Sticker, Trash2 } from 'lucide-react'
 import { useI18n } from '../i18n'
@@ -120,8 +118,8 @@ export function EmojiPicker({ insert, rememberSelection, disabled }: {
     <Button ref={trigger} type="button" size="icon" variant="ghost" aria-label={t('Emoji')} title={t('Emoji')} aria-expanded={open}
       disabled={disabled} aria-controls={open ? id : undefined} onPointerDown={rememberSelection}
       onClick={() => setOpen(value => !value)}><Smile size={18} /></Button>
-    {open && <section id={id} className="emoji-popover" aria-label={t('Emoji')} {...motionProps({ motion: 'fade', motionDuration: 140 })}>
-      <Input ref={search} type="search" aria-label={t('搜索 Emoji')} placeholder={t('搜索 Emoji')}
+    {open && <section id={id} className="emoji-popover" aria-label={t('Emoji')}>
+      <input ref={search} type="search" aria-label={t('搜索 Emoji')} placeholder={t('搜索 Emoji')}
         value={query} onChange={event => { setQuery(event.target.value); setActive(0) }}
         onKeyDown={event => { if (event.key === 'ArrowDown' && visible.length) { event.preventDefault(); focus(0) } }} />
       {tab === 'custom' && <div className="meme-tools">

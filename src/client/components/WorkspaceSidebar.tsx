@@ -1,9 +1,8 @@
-import { DoorOpen, LayoutGrid, LogOut, Mic, MicOff, Settings2, UsersRound, Volume2, VolumeX } from 'lucide-react'
+import { AudioLines, DoorOpen, LayoutGrid, LogOut, Mic, MicOff, Settings2, UsersRound, Volume2, VolumeX } from 'lucide-react'
 import type { MeshChat } from '../state/useMeshChat'
 import { useI18n } from '../i18n'
 import { roomStatusText } from './connectionLabels'
 import { IconAction } from './ui/IconAction'
-import { StatusDot } from './komponents/status-dot'
 
 export function WorkspaceSidebar({ app, view, lobby, room, settings, leave }: {
   app: MeshChat; view: 'lobby' | 'room' | 'settings'; lobby(): void; room(): void; settings(): void; leave(): void;
@@ -14,9 +13,7 @@ export function WorkspaceSidebar({ app, view, lobby, room, settings, leave }: {
   const speakers = t(app.media.deafened ? '恢复扬声器' : '静音扬声器')
   return <aside className="sidebar">
     <a href="/" className="brand" onClick={event => { event.preventDefault(); lobby() }}>
-      <span className="brand-icon" aria-hidden="true">
-        <svg width="36" height="36" viewBox="0 0 40 40"><use href="/meshchat.svg#waveform" /></svg>
-      </span><span>MeshChat<small>{t('点对点语音')}</small></span>
+      <span className="brand-icon"><AudioLines size={23} /></span><span>MeshChat<small>{t('点对点语音')}</small></span>
     </a>
     <nav aria-label={t('主导航')}><p>{t('工作区')}</p>
       <button aria-current={current('lobby')} onClick={lobby}><LayoutGrid size={18} />{t('语音大厅')}</button>
@@ -26,7 +23,7 @@ export function WorkspaceSidebar({ app, view, lobby, room, settings, leave }: {
     {app.room && view !== 'room' && <section className="active-room-card" aria-label={t('当前房间')}>
       <strong>{app.room.name}</strong>
       <div className="active-room-status">
-        <StatusDot className="room-status" variant={app.status === 'connected' ? 'success' : 'neutral'}>{t(roomStatusText[app.status])}</StatusDot>
+        <span className="room-status"><i className={app.status === 'connected' ? 'online' : ''} />{t(roomStatusText[app.status])}</span>
         <span><UsersRound size={14} />{t('{count} 人在线', { count: app.members.length })}</span>
         <span>{app.media.muted ? <MicOff size={14} /> : <Mic size={14} />}{t(app.media.muted ? '已静音' : '麦克风已开')}</span>
       </div>

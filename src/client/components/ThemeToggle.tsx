@@ -39,9 +39,6 @@ export function ThemeToggle() {
   useLayoutEffect(() => {
     const root = document.documentElement;
     root.dataset.theme = dark ? "dark" : "light";
-    root.classList.toggle("dark", dark);
-    const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
-    if (favicon) favicon.setAttribute("href", dark ? "/meshchat-dark.svg" : "/meshchat.svg");
     const themeColor = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
     if (themeColor) themeColor.content = getComputedStyle(root).backgroundColor;
   }, [dark]);

@@ -51,8 +51,6 @@ Service Worker 缓存应用静态资源，首次使用增强模式后可缓存�
 
 ## 开发命令
 
-前端使用 Komponents 的 Studio 主题和 Tailwind CSS v4。组件源码保存在 `src/client/components/komponents/`，布局及原生控件通过 `src/client/index.css` 共用主题变量。新增组件可用本地 shadcn CLI，例如 `pnpm exec shadcn add @komponents/badge`。更新已有组件时先查看 registry 内容并检查本地适配。
-
 | 命令 | 用途 |
 | --- | --- |
 | `pnpm dev` | 在 5173 启动本地 Vite 和 Worker |

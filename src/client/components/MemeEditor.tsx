@@ -1,4 +1,3 @@
-import { Input } from './komponents/input'
 import { useEffect, useRef, useState } from 'react'
 import { useI18n } from '../i18n'
 import { compressImage, inspectImage, memeLimits, needsCompression, type PreparedImage } from '../rtc/imageFiles'
@@ -62,7 +61,7 @@ export function MemeEditor({ source, current, close }: { source?: MemeSource; cu
     <div className="form-stack image-confirm">
       {image && <BlobImage blob={image.blob} width={image.width} height={image.height} alt={t('图片预览')} />}
       {!image && !current && !problem && <p role="status">{t('正在读取图片…')}</p>}
-      <label>{t('Meme 名称')}<Input disabled={working || (!image && !current)} maxLength={100}
+      <label>{t('Meme 名称')}<input disabled={working || (!image && !current)} maxLength={100}
         value={name} onChange={event => setName(event.currentTarget.value)} onKeyDown={event => {
           if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); void submit() }
         }} /></label>

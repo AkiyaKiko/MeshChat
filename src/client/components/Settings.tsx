@@ -1,4 +1,3 @@
-import { Input } from './komponents/input'
 import { useI18n } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { AudioLines, Bell, Bug, Network, ShieldCheck } from "lucide-react";
@@ -12,12 +11,9 @@ import { policyName } from "./connectionLabels";
 import { Button } from "./ui/Button";
 import { AudioProcessing } from './AudioProcessing';
 import { MicrophoneTest } from './MicrophoneTest';
-import { Switch } from "./komponents/switch";
-import { motionProps } from "../lib/komponents-motion";
 
 function Toggle({ label, checked, change, disabled }: { label: string; checked: boolean; change(v: boolean): void; disabled?: boolean }) {
-  return <label className="toggle-line"><span>{label}</span><Switch motion="fade" motionDuration={150}
-    disabled={disabled} checked={checked} onCheckedChange={change} /></label>;
+  return <label className="toggle-line"><span>{label}</span><input type="checkbox" role="switch" disabled={disabled} checked={checked} onChange={e => change(e.target.checked)} /></label>;
 }
 
 function Volume({ label, value, change }: { label: string; value: number; change(v: number): void }) {
@@ -109,7 +105,7 @@ export function Settings({ app, tab, onTab }: { app: MeshChat; tab: SettingsTab;
   }
   const canSelectOutput = typeof HTMLMediaElement !== "undefined" && ("setSinkId" in HTMLMediaElement.prototype || (typeof AudioContext !== "undefined" && "setSinkId" in AudioContext.prototype));
   const deviceOptions = (kind: MediaDeviceKind) => devices.filter(d => d.kind === kind && d.deviceId && d.deviceId !== "default").map((d, i) => <option value={d.deviceId} key={d.deviceId}>{d.label || t("设备 {count}", { count: i + 1 })}</option>);
-  return <main className="main settings-page" {...motionProps({ motion: "fade", motionDuration: 160 })}>
+  return <main className="main settings-page">
     <header className="page-heading"><h1>{t("设置")}</h1></header>
     <nav className="settings-tabs" aria-label={t("设置分类")}>{([["audio",t("音频"),AudioLines],["network",t("网络"),Network],["notifications",t("通知"),Bell],["privacy",t("隐私"),ShieldCheck],["debug",t("调试"),Bug]] as const).map(([id,label,Icon]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => { onTab(id); setFeedback(""); }}><Icon size={16} /><span>{label}</span></button>)}</nav>
     <form className="form-stack settings-panel" onSubmit={async e => { e.preventDefault(); if (!validateTurn()) { onTab("network"); return; } setWorking(true); try { await app.updateSettings(draft); pushToast({ type: "success", title: t("设置已保存。") }); } catch { /* RoomClient reports the error globally. */ } finally { if (mounted.current) setWorking(false); } }}>
@@ -143,8 +139,8 @@ export function Settings({ app, tab, onTab }: { app: MeshChat; tab: SettingsTab;
       {tab === "network" && <>
         <label>{t("直连失败时")}<select value={draft.relayPolicy} onChange={e => edit("relayPolicy",e.target.value as MeshSettings["relayPolicy"])}>{Object.entries(policyName).map(([id,name]) => <option key={id} value={id}>{t(name)}</option>)}</select></label>
         <p className="form-note"><strong>{t("自定义 TURN")}</strong><br />{t("未填写自定义 TURN 地址时，只会尝试直连。")}</p>
-        <label>{t("TURN 地址")}<Input autoComplete="off" placeholder="turn:turn.example.com:3478, turns:turn.example.com:5349" value={draft.turnUrl} onChange={e => edit("turnUrl",e.target.value)} /></label>
-        <div className="field-pair"><label>{t("TURN 用户名")}<Input autoComplete="off" value={draft.turnUsername} onChange={e => edit("turnUsername",e.target.value)} /></label><label>{t("TURN 密码")}<Input type="password" autoComplete="off" value={draft.turnPassword} onChange={e => edit("turnPassword",e.target.value)} /></label></div>
+        <label>{t("TURN 地址")}<input autoComplete="off" placeholder="turn:turn.example.com:3478, turns:turn.example.com:5349" value={draft.turnUrl} onChange={e => edit("turnUrl",e.target.value)} /></label>
+        <div className="field-pair"><label>{t("TURN 用户名")}<input autoComplete="off" value={draft.turnUsername} onChange={e => edit("turnUsername",e.target.value)} /></label><label>{t("TURN 密码")}<input type="password" autoComplete="off" value={draft.turnPassword} onChange={e => edit("turnPassword",e.target.value)} /></label></div>
         {app.mesh ? <Button type="button" variant="secondary" disabled={working || !draft.turnUrl.trim()} onClick={async () => {
           if (!validateTurn()) return;
           setWorking(true); setFeedback("正在测试 TURN 候选地址…");

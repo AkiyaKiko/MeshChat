@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="zh-CN" data-k-style="studio">
+<html lang="zh-CN">
 	<head>
 		<meta charset="UTF-8" />
 		<link rel="icon" type="image/svg+xml" href="/meshchat.svg" />
 		<link rel="manifest" href="/manifest.webmanifest" />
 		<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
-		<meta name="theme-color" content="#ffffff" />
+		<meta name="theme-color" content="#f6f7f3" />
 		<meta name="referrer" content="no-referrer" />
 		<meta name="description" content="MeshChat 临时多人语音和文字房间，通过邀请链接建立点对点连接。" />
 		<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
@@ -20,9 +20,6 @@
 					if (saved === "dark" || saved === "light") theme = saved;
 				} catch {}
 				document.documentElement.dataset.theme = theme;
-				document.documentElement.classList.toggle("dark", theme === "dark");
-				document.querySelector('link[rel="icon"]').href = theme === "dark" ? "/meshchat-dark.svg" : "/meshchat.svg";
-				document.querySelector('meta[name="theme-color"]').content = theme === "dark" ? "#191a20" : "#ffffff";
 			})();
 		</script>
 		<title>MeshChat · 语音大厅</title>
