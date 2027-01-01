@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
-test("theme follows the system until a choice is made and remembers that choice", async ({ page }, testInfo) => {
-  await page.emulateMedia({ colorScheme: "dark" });
+test("uses the dark theme by default and remembers manual choices", async ({ page }, testInfo) => {
+  await page.emulateMedia({ colorScheme: "light" });
   await page.goto("/");
   const toggle = page.getByRole("button", { name: "深色模式" });
   const root = page.locator("html");
@@ -16,18 +16,18 @@ test("theme follows the system until a choice is made and remembers that choice"
   await page.keyboard.press("Escape");
 
   await page.emulateMedia({ colorScheme: "light" });
-  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
   await toggle.focus();
   await page.keyboard.press("Space");
-  await expect(root).toHaveCSS("color-scheme", "dark");
+  await expect(root).toHaveCSS("color-scheme", "light");
 
   await page.reload();
-  await expect(toggle).toHaveAttribute("aria-pressed", "true");
-  await expect(root).toHaveCSS("color-scheme", "dark");
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await expect(root).toHaveCSS("color-scheme", "light");
 
   await page.emulateMedia({ colorScheme: "dark" });
   await toggle.click();
   await page.reload();
-  await expect(toggle).toHaveAttribute("aria-pressed", "false");
-  await expect(root).toHaveCSS("color-scheme", "light");
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(root).toHaveCSS("color-scheme", "dark");
 });

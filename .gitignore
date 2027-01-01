@@ -33,6 +33,13 @@ logs/
 .pnpm-debug.log*
 report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 
+# TinyASR runtime assets (multi-MB binaries served from /tinyasr, not imported by the build).
+# Recreate public/tinyasr/ from tinyasr project artifacts: tinyasr.wasm, tinyasr-relaxed.wasm,
+# tinyasr-mt.wasm, tinyasr-mt-relaxed.wasm, silero_vad.onnx.gz, tinypar.tpar.gz,
+# zh.tzf.gz, en-ru-uk.tzf.gz, ja.tzf.gz, tinylid.bin.gz
+/public/tinyasr/
+/TINYASR_HANDOFF.md
+
 # Local editor, OS and merge artifacts
 .vscode/
 .idea/

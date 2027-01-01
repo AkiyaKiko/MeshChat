@@ -17,6 +17,8 @@ import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { ToastHost } from "./components/ToastHost";
 import { PwaControls } from "./components/PwaControls";
 import { DebugControls } from "./components/DebugConsole";
+import { CaptionOverlay } from "./components/CaptionOverlay";
+import { useCompactRoom } from "./components/useCompactRoom";
 import { Button } from "./components/ui/Button";
 import "./App.css";
 
@@ -27,6 +29,8 @@ type Confirmation = { roomId: string; roomName: string; target?: string; action?
 function App() {
   const { t, language, message } = useI18n();
   const app = useMeshChat();
+  const compactRoom = useCompactRoom();
+  const [captionDock, setCaptionDock] = useState<{ roomId: string; visible: boolean } | null>(null);
   const { error: appError, clearError } = app;
   const online = useOnline();
   const path = usePath();
@@ -153,11 +157,15 @@ function App() {
       {!online && <p className="offline-note" role="status">{t("当前处于离线状态。加入房间和通话需要网络。")}</p>}
       {tab ? <Settings app={app} tab={tab} onTab={onSettings} /> :
         shownRoom ? <Suspense fallback={<main className="main room-view"><p role="status">{t("正在加载房间…")}</p></main>}>
-          <Room key={shownRoom.id} app={app} onSettings={onSettings} onLeave={leave} />
+          <Room key={shownRoom.id} app={app} onSettings={onSettings} onLeave={leave} compact={compactRoom}
+            chatCaptions={app.captionsEnabled && captionDock?.roomId === shownRoom.id && captionDock.visible}
+            showChatCaptions={visible => setCaptionDock(current => visible || current?.roomId === shownRoom.id
+              ? { roomId: shownRoom.id, visible } : current)}
+            undockCaptions={() => setCaptionDock(null)} />
         </Suspense> :
         <Lobby settings={app.settings} recentRoom={roomId && roomName ? { id: roomId, name: roomName, count: app.members.length } : undefined}
           checkRoom={app.checkRoom} onCreate={() => open({ type: "create" })} onJoin={joinRoom} onSettings={onSettings} />}
-      <Footer />
+      <Footer peers={roomId && app.settings.showNetworkRates ? app.media.peers : undefined} />
     </div>
     {admission && <Dialog key={admission.type} title={t(admission.type === "create" ? "创建房间" : "加入房间")} onClose={closeAdmission}>
       <Admission key={admission.type === "join" ? admission.id : "create"} app={app} roomId={admission.type === "join" ? admission.id : undefined} submit={submit} />
@@ -176,6 +184,11 @@ function App() {
       </div>
     </Dialog>}
     <ToastHost />
+    {!compactRoom && roomId && app.captionsEnabled && captionDock?.roomId !== roomId && <CaptionOverlay key={roomId} roomId={roomId}
+      selfId={app.selfId} onSettings={() => onSettings("captions")} onDock={() => {
+        setCaptionDock({ roomId, visible: true });
+        if (!shownRoom) showRoom(roomId);
+      }} />}
   </div>;
 }
 

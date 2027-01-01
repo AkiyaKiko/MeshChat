@@ -1,14 +1,34 @@
 import type { ImageAttachment } from './types'
 
-export const imageLimits = { original: 20_000_000, send: 2_000_000, side: 2560, quality: 0.82 } as const
-export const memeLimits = { original: 5_000_000, send: 128_000, side: 128, count: 40, storage: 4_000_000 } as const
+export const imageLimits = { original: 128_000_000, send: 2_000_000, side: 2560, quality: 0.82 } as const
+export const memeLimits = { original: 128_000_000, send: 128_000, side: 128, count: 40, storage: 256_000_000 } as const
+export const originalImageLimits = { send: imageLimits.original, side: 12000 } as const
+export const videoLimit = 1_024_000_000
+export const originalMemeLimits = { send: memeLimits.original, side: 4096 } as const
 export const messageIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const extensions = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' } as const
+const extensions = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'video/mp4': 'mp4', 'video/webm': 'webm' } as const
 type Mime = ImageAttachment['mimeType']
 type Shape = { mimeType: Mime; width: number; height: number }
 export type PreparedImage = Omit<ImageAttachment, 'id' | 'digest'> & { blob: Blob }
 const hasTag = (bytes: Uint8Array, offset: number, text: string) =>
   [...text].every((char, index) => bytes[offset + index] === char.charCodeAt(0))
+
+export const isVideo = (mime: string) => mime === 'video/mp4' || mime === 'video/webm'
+export const mediaLimit = (mime: string) => isVideo(mime) ? videoLimit : originalImageLimits.send
+
+async function videoSignature(blob: Blob, mime: string) {
+  const bytes = new Uint8Array(await blob.slice(0, 16).arrayBuffer())
+  return mime === 'video/mp4' ? hasTag(bytes, 4, 'ftyp')
+    : bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3
+}
+
+export async function inspectMedia(file: File | Blob, name = (file as File).name ?? 'video'): Promise<PreparedImage> {
+  if (!isVideo(file.type)) return inspectImage(file, name)
+  if (file.size > videoLimit) throw new Error('视频不能超过 1024 MB。')
+  if (!await videoSignature(file, file.type)) throw new Error('请选择有效的 MP4 或 WebM 视频。')
+  const mimeType = file.type as 'video/mp4' | 'video/webm'
+  return { blob: file, fileName: safeImageName(name, mimeType), mimeType, size: file.size, width: 1, height: 1 }
+}
 
 function checkAnimationSize(shape: Shape, frames: number) {
   if (frames < 1 || frames > 1000 || frames * shape.width * shape.height > 128_000_000) {
@@ -35,8 +55,8 @@ export function parseAttachment(value: unknown, id: string): ImageAttachment | u
   const item = value as ImageAttachment
   if (item.id !== id || id !== id.toLowerCase() || !messageIdPattern.test(id) || typeof item.fileName !== 'string' || item.fileName.length > 160 ||
       !Object.prototype.hasOwnProperty.call(extensions, item.mimeType) || !Number.isInteger(item.size) ||
-      item.size < 1 || item.size > imageLimits.send || !Number.isInteger(item.width) || !Number.isInteger(item.height) ||
-      item.width < 1 || item.height < 1 || Math.max(item.width, item.height) > imageLimits.side ||
+      item.size < 1 || item.size > mediaLimit(item.mimeType) || !Number.isInteger(item.width) || !Number.isInteger(item.height) ||
+      item.width < 1 || item.height < 1 || Math.max(item.width, item.height) > originalImageLimits.side ||
       typeof item.digest !== 'string' || !/^[0-9a-f]{64}$/.test(item.digest)) return
   return { id, fileName: safeImageName(item.fileName, item.mimeType), mimeType: item.mimeType, size: item.size,
     width: item.width, height: item.height, digest: item.digest }
@@ -194,7 +214,7 @@ async function checkGifFrames(blob: Blob, shape: Shape) {
 
 export async function inspectImage(file: Blob, name = (file as File).name ?? 'image', meme = false): Promise<PreparedImage> {
   if (file.size > (meme ? memeLimits.original : imageLimits.original)) {
-    throw new Error(meme ? '原始 Meme 不能超过 5 MB。' : '原始图片不能超过 20 MB。')
+    throw new Error('原始图片不能超过 128 MB。')
   }
   const maxSide = meme ? 4096 : 12000, maxPixels = meme ? 16_000_000 : 50_000_000
   const header = await checkedHeader(file, maxSide, maxPixels)
@@ -262,14 +282,26 @@ export async function compressImage(source: PreparedImage, signal: AbortSignal, 
 
 export async function imageDigest(blob: Blob) {
   if (!crypto.subtle) throw new Error('图片聊天需要 HTTPS 或 localhost。')
-  const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())
+  const block = 8 * 1024 * 1024
+  let content: ArrayBuffer
+  if (blob.size <= 16_000_000) content = await blob.arrayBuffer()
+  else {
+    const hashes = new Uint8Array(Math.ceil(blob.size / block) * 32)
+    for (let offset = 0; offset < blob.size; offset += block) {
+      const hash = await crypto.subtle.digest('SHA-256', await blob.slice(offset, offset + block).arrayBuffer())
+      hashes.set(new Uint8Array(hash), offset / block * 32)
+    }
+    content = hashes.buffer
+  }
+  const digest = await crypto.subtle.digest('SHA-256', content)
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
 export async function validateReceivedImage(blob: Blob, image: ImageAttachment, verifyDigest = true) {
   if (blob.size !== image.size || blob.type !== image.mimeType) return false
   try {
-    const header = await checkedHeader(blob, imageLimits.side, imageLimits.side ** 2)
+    if (isVideo(image.mimeType)) return await videoSignature(blob, image.mimeType) && (!verifyDigest || await imageDigest(blob) === image.digest)
+    const header = await checkedHeader(blob, originalImageLimits.side, 50_000_000)
     if (header.mimeType !== image.mimeType || (verifyDigest && await imageDigest(blob) !== image.digest)) return false
     const decoded = await openImage(blob)
     try { return decoded.width === image.width && decoded.height === image.height }

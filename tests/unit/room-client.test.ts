@@ -9,6 +9,7 @@ vi.mock('../../src/client/rtc', () => ({
   MeshTransport: class {
     setPeers() {}
     setUsername() {}
+    setCaptionSink() {}
     playMembershipSound() {}
     setTyping() {}
     async setSettings() {}

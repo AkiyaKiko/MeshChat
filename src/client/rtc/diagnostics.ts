@@ -1,7 +1,7 @@
 import { bitrateRange, normalizeBitrate, type MeshSettings, type PeerStats } from './types';
 
 type Counters = { time: number; bytes?: number; received?: { id: string; packets: number; lost: number } };
-export type PreviousSample = { counters?: Counters };
+export type PreviousSample = { counters?: Counters; transport?: { id: string; time: number; sent?: number; received?: number } };
 const weakThresholds = { rttMs: 350, lossPercent: 5, jitterMs: 40 };
 export type QualityHistory = { quality: PeerStats['quality']; weak: number; normal: number };
 
@@ -83,6 +83,17 @@ export async function sampleStats(pc: RTCPeerConnection, previous: PreviousSampl
     jitterMs: receiving?.jitter === undefined ? undefined : Math.round(receiving.jitter * 1000),
     outgoingKbps: pair?.availableOutgoingBitrate === undefined ? undefined : Math.round(pair.availableOutgoingBitrate / 1000),
   };
+  if (pair) {
+    const last = previous.transport;
+    const elapsed = pair.timestamp - (last?.time ?? pair.timestamp);
+    if (last?.id === pair.id && elapsed > 0) {
+      const rate = (now?: number, before?: number) => now !== undefined && before !== undefined && now >= before
+        ? (now - before) * 8 / elapsed : undefined;
+      stats.uploadKbps = rate(pair.bytesSent, last.sent);
+      stats.downloadKbps = rate(pair.bytesReceived, last.received);
+    }
+    previous.transport = { id: pair.id, time: pair.timestamp, sent: pair.bytesSent, received: pair.bytesReceived };
+  } else delete previous.transport;
   const time = sending?.timestamp ?? receiving?.timestamp;
   if (time !== undefined) {
     const received = receiving?.packetsReceived !== undefined && receiving.packetsLost !== undefined
@@ -139,4 +150,10 @@ export function limitBitrate(sender: RTCRtpSender | undefined, settings: MeshSet
   });
   senderUpdates.set(sender, next);
   return next.finally(() => { if (senderUpdates.get(sender) === next) senderUpdates.delete(sender); });
+}
+
+export function formatNetworkRate(rate: number | undefined, language: string) {
+  if (rate === undefined) return '—';
+  return new Intl.NumberFormat(language, { maximumFractionDigits: 1 }).format(rate >= 1000 ? rate / 1000 : rate)
+    + (rate >= 1000 ? ' Mbps' : ' Kbps');
 }

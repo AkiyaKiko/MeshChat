@@ -30,10 +30,23 @@ async function choose(page: Page, name: string, mime: string, options: { width?:
     ctx.fillRect(0, 0, 30, 30);
     let blob: Blob;
     if (mime === "image/svg+xml") blob = new Blob(["<svg xmlns='http://www.w3.org/2000/svg'/>"], { type: mime });
+    else if (mime === "video/webm") {
+      const stream = canvas.captureStream(15);
+      const recorder = new MediaRecorder(stream, { mimeType: mime });
+      const parts: Blob[] = [];
+      blob = await new Promise<Blob>(resolve => {
+        recorder.ondataavailable = event => parts.push(event.data);
+        recorder.onstop = () => resolve(new Blob(parts, { type: mime }));
+        recorder.start();
+        const timer = window.setInterval(() => ctx.fillRect(0, 0, 40, 40), 80);
+        setTimeout(() => { clearInterval(timer); recorder.stop(); }, 650);
+      });
+      stream.getTracks().forEach(track => track.stop());
+    }
     else if (mime === "image/gif") blob = new Blob([Uint8Array.from([71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 128, 0, 0,
       255, 0, 0, 0, 0, 0, 33, 249, 4, 0, 0, 0, 0, 0, 44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 68, 1, 0, 59])], { type: mime });
     else blob = await new Promise(resolve => canvas.toBlob(value => resolve(value!), mime, .85));
-    const label = options.meme ? "添加自定义 Emoji" : "选择图片";
+    const label = options.meme ? "添加自定义 Emoji" : "选择图片或视频";
     const input = document.querySelector<HTMLInputElement>(`input[type="file"][aria-label="${label}"]`)!;
     const data = new DataTransfer();
     const padding = Math.max(0, (options.pad ?? 0) - blob.size);
@@ -57,6 +70,14 @@ async function paste(page: Page, names: string[], text = "") {
     }
     input.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
   }, { names, text });
+}
+
+async function chooseOriginal(page: Page, meme = false) {
+  const dialog = page.getByRole("dialog", { name: meme ? "保存为我的 Meme" : "选择图片质量" });
+  const compression = dialog.getByRole("checkbox", { name: "压缩附件" });
+  await expect(compression).toBeChecked();
+  await compression.uncheck();
+  await dialog.getByRole("button", { name: meme ? "保存原图" : "使用原图", exact: true }).click();
 }
 
 test("emoji tabs, flat grid, multilingual search, keyboard, selection and P2P Unicode history", async ({ page: alice, browser }) => {
@@ -105,6 +126,7 @@ test("emoji tabs, flat grid, multilingual search, keyboard, selection and P2P Un
 });
 
 test("images stay P2P with local compression, confirmed sending, preview and history", async ({ page: alice, browser }) => {
+  test.setTimeout(120_000);
   await alice.addInitScript(() => {
     const sent = { files: 0, max: 0, metadata: 0 };
     Object.defineProperty(window, "sentImages", { value: sent });
@@ -115,7 +137,7 @@ test("images stay P2P with local compression, confirmed sending, preview and his
         sent.max = Math.max(sent.max, data.byteLength);
       }
       if (this.label === "meshchat-chat" && typeof data === "string" && JSON.parse(data).message?.type === "rich") {
-        sent.metadata += data.length;
+        sent.metadata = Math.max(sent.metadata, data.length);
       }
       Reflect.apply(original, this, [data]);
     };
@@ -130,16 +152,43 @@ test("images stay P2P with local compression, confirmed sending, preview and his
     await expect(alice.getByText("已连接 1 人", { exact: true })).toBeVisible();
     await choose(alice, "unsupported.svg", "image/svg+xml");
     await expect(alice.getByRole("alert")).toContainText("请选择有效的");
-    await choose(alice, "over.png", "image/png", { pad: 20_000_001 });
+    await choose(alice, "over.png", "image/png", { pad: 128_000_001 });
     await expect(alice.getByRole("alert").filter({ hasText: "原始图片不能超过" })).toBeVisible();
     await choose(alice, "large.gif", "image/gif", { pad: 2_000_001 });
-    let dialog = alice.getByRole("dialog", { name: "图片需要压缩才能插入" });
-    await expect(dialog).toContainText("GIF 动画将丢失");
+    let dialog = alice.getByRole("dialog", { name: "选择图片质量" });
+    await expect(dialog).toContainText("使用原图可保留动画");
     await dialog.getByRole("button", { name: "取消", exact: true }).click();
     await expect(bob.getByRole("log").getByRole("img")).toHaveCount(0);
 
+    await choose(alice, "original.gif", "image/gif", { pad: 17_000_001 });
+    await chooseOriginal(alice);
+    await alice.getByRole("button", { name: "发送消息" }).click();
+    const original = bob.getByRole("button", { name: "预览图片：original.gif" }).getByRole("img");
+    await expect(original).toBeVisible({ timeout: 45_000 });
+    expect(await original.evaluate(async (image: HTMLImageElement) => {
+      const blob = await (await fetch(image.src)).blob();
+      return [blob.type, blob.size];
+    })).toEqual(["image/gif", 17_000_001]);
+    await choose(alice, "room-clip.webm", "video/webm");
+    await chooseOriginal(alice);
+    await alice.getByRole("button", { name: "发送消息" }).click();
+    const receivedVideo = bob.locator("video.chat-video");
+    await expect(receivedVideo).toBeVisible();
+    await expect.poll(() => receivedVideo.evaluate((video: HTMLVideoElement) => video.videoWidth)).toBe(80);
+    await expect(alice.locator(".footer-network")).toContainText(/上行\s+\d/);
+    await expect(alice.locator(".mesh-bandwidth")).toContainText(/(?:Mbps|Kbps)/);
+    await choose(alice, "compressed.webm", "video/webm", { pad: 1_000_000 });
+    await expect(dialog.getByRole("checkbox", { name: "压缩附件" })).toBeChecked();
+    await dialog.getByRole("button", { name: "压缩并插入", exact: true }).click();
+    await expect(dialog).toHaveCount(0, { timeout: 20_000 });
+    await alice.getByRole("button", { name: "发送消息" }).click();
+    const compressed = bob.locator(".chat-image").filter({ hasText: "compressed.webm" }).locator("video");
+    await expect(compressed).toBeVisible();
+    expect(await compressed.evaluate(async (video: HTMLVideoElement) => (await (await fetch(video.src)).blob()).size)).toBeLessThan(1_000_000);
+
     for (const [name, mime] of [["photo.jpg", "image/jpeg"], ["animated.gif", "image/gif"], ["photo.webp", "image/webp"]]) {
       await choose(alice, name, mime);
+      await chooseOriginal(alice);
       await expect(alice.locator(".composer-picture img")).toHaveAttribute("alt", name);
       await expect(bob.getByRole("button", { name: "预览图片：" + name })).toHaveCount(0);
       await alice.getByRole("button", { name: "发送消息" }).click();
@@ -148,7 +197,7 @@ test("images stay P2P with local compression, confirmed sending, preview and his
     }
     await bob.getByRole("button", { name: "语音大厅", exact: true }).click();
     await choose(alice, "alpha.png", "image/png", { width: 2800, pad: 2_000_001 });
-    dialog = alice.getByRole("dialog", { name: "图片需要压缩才能插入" });
+    dialog = alice.getByRole("dialog", { name: "选择图片质量" });
     await expect(dialog).toContainText("2800 × 64");
     await dialog.getByRole("button", { name: "压缩并插入", exact: true }).click();
     await alice.getByRole("button", { name: "发送消息" }).click();
@@ -182,7 +231,7 @@ test("images stay P2P with local compression, confirmed sending, preview and his
     const sent = await alice.evaluate(() => (window as unknown as { sentImages: { files: number; max: number; metadata: number } }).sentImages);
     expect(sent.files).toBeGreaterThanOrEqual(4);
     expect(sent.max).toBeLessThanOrEqual(12 * 1024 + 23);
-    expect(sent.metadata).toBeLessThan(4000);
+    expect(sent.metadata).toBeLessThan(1000);
     const late = await join(browser, url, "Late");
     try { await expect(late.getByRole("button", { name: "预览图片：alpha.webp" })).toBeVisible(); }
     finally { await late.context().close(); }
@@ -192,12 +241,33 @@ test("images stay P2P with local compression, confirmed sending, preview and his
   } finally { await bob.context().close(); }
 });
 
+test("saves adjustable history and footer network preferences while a room stays connected", async ({ page }) => {
+  await create(page, "Network preferences");
+  await expect(page.locator(".footer-network")).toBeVisible();
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await page.getByRole("button", { name: "网络", exact: true }).click();
+  await expect(page.getByLabel("网速采样间隔")).toHaveValue("3");
+  await page.getByLabel("网速采样间隔").fill("0.5");
+  await page.getByRole("switch", { name: "在底部显示实时上下行" }).uncheck();
+  await page.getByRole("button", { name: "隐私", exact: true }).click();
+  await page.getByLabel("历史消息条数上限").fill("42");
+  await page.getByLabel("历史附件预算").selectOption("manual");
+  await page.getByLabel("历史附件上限（MB）").fill("64");
+  await page.getByRole("button", { name: "保存设置" }).click();
+  await expect(page.getByText("设置已保存。", { exact: true })).toBeVisible();
+  await expect(page.locator(".footer-network")).toHaveCount(0);
+  const settings = await page.evaluate(() => JSON.parse(localStorage.getItem("meshchat.settings.v1")!));
+  expect(settings).toMatchObject({ historyMessageLimit: 42, historyBudgetMB: 64, showNetworkRates: false, networkIntervalMs: 500 });
+  await expect(page.getByRole("region", { name: "当前房间" })).toContainText("Network preferences");
+});
+
 test("a received photo is saved locally, deduplicated, then shared again inside a mixed draft", async ({ page: alice, browser }) => {
   const url = await create(alice, "Meme exchange");
   const bob = await join(browser, url, "Bob");
   try {
     await expect(alice.getByText("已连接 1 人", { exact: true })).toBeVisible();
     await choose(alice, "wide.png", "image/png", { width: 300 });
+    await chooseOriginal(alice);
     await expect(alice.locator(".composer-picture")).toHaveCount(1);
     await alice.getByRole("button", { name: "发送消息" }).click();
     const source = bob.getByRole("button", { name: "预览图片：wide.png" });
@@ -245,6 +315,7 @@ test("a received photo is saved locally, deduplicated, then shared again inside 
     await expect(editor.locator(".composer-picture-inline")).toHaveCount(1);
     await editor.press("End");
     await paste(bob, ["paste-one.png", "paste-two.png"], " tail");
+    await chooseOriginal(bob);
     await expect(editor.locator(".composer-picture-block")).toHaveCount(2);
     await paste(bob, [], " final");
     await expect(editor).toContainText("final");
@@ -255,6 +326,7 @@ test("a received photo is saved locally, deduplicated, then shared again inside 
     await expect(removed).toHaveCount(0);
     expect(await bob.evaluate(url => fetch(url!).then(() => false, () => true), temporary)).toBe(true);
     await paste(bob, ["paste-three.png"]);
+    await chooseOriginal(bob);
     await expect(editor.locator(".composer-picture-block")).toHaveCount(2);
     await editor.dispatchEvent("compositionstart", { data: "語" });
     await editor.dispatchEvent("keydown", { key: "Enter", code: "Enter", isComposing: true, keyCode: 229 });
@@ -270,7 +342,8 @@ test("a received photo is saved locally, deduplicated, then shared again inside 
     await mixed.locator(".chat-image-inline").hover();
     await mixed.locator(".chat-image-inline").getByRole("button", { name: "保存为我的 Meme" }).click();
     const inlineSave = alice.getByRole("dialog", { name: "保存为我的 Meme", exact: true });
-    await inlineSave.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(inlineSave).toBeVisible();
+    await chooseOriginal(alice, true);
     await expect(alice.getByText("已保存到我的 Meme。")).toBeVisible();
 
     await trigger.click();
@@ -298,9 +371,8 @@ test("custom meme uploads confirm oversized GIF conversion and enforce the Index
   await expect(save).toContainText("GIF 动画将丢失");
   await save.getByRole("button", { name: "取消" }).click();
   await expect(page.getByText("还没有自定义 Meme。")).toBeVisible();
-  await choose(page, "loop.gif", "image/gif", { meme: true });
-  await expect(save.getByText("GIF 动画将丢失", { exact: false })).toHaveCount(0);
-  await save.getByRole("button", { name: "保存", exact: true }).click();
+  await choose(page, "loop.gif", "image/gif", { pad: 129_000, meme: true });
+  await chooseOriginal(page, true);
   await expect(page.getByRole("button", { name: "loop", exact: true })).toBeVisible();
   const stored = await page.evaluate(() => new Promise<{ count: number; type: string }>((resolve, reject) => {
     const request = indexedDB.open("meshchat.emoji", 1);
@@ -386,7 +458,25 @@ test("sidebar shortcuts and live Opus caps preserve peers and Enhanced processin
     await card.getByRole("button", { name: "开启麦克风" }).click();
     await expect.poll(async () => (await sample()).enabled).toBe(true);
     await card.getByRole("button", { name: "返回当前房间" }).click();
+    const beforeGain = await sample();
+    await alice.getByRole("button", { name: "成员详情 Bob" }).click();
+    const gain = alice.getByRole("combobox", { name: "成员增益" });
+    await expect(gain).toHaveValue("inherit");
+    await gain.selectOption("manual");
+    const memberVolume = alice.getByRole("slider", { name: /成员音量/ });
+    await memberVolume.press("End");
+    await expect(memberVolume).toHaveValue("300");
+    await gain.selectOption("auto");
+    await expect(memberVolume).toHaveCount(0);
+    await gain.selectOption("inherit");
+    await alice.getByRole("button", { name: "关闭弹窗" }).click();
+    expect(await sample()).toEqual(beforeGain);
     await alice.getByRole("button", { name: "音频设置" }).click();
+    await alice.getByRole("combobox", { name: "输入音量" }).selectOption("auto");
+    await alice.getByRole("slider", { name: /输出音量/ }).press("End");
+    await alice.getByRole("button", { name: "保存设置" }).click();
+    await expect(alice.getByText("设置已保存。", { exact: true })).toBeVisible();
+    expect(await sample()).toEqual(beforeGain);
     const slider = alice.getByRole("slider", { name: "最大音频码率上限" });
     await expect(slider).toHaveValue("32");
     await alice.getByRole("combobox", { name: "语音码率" }).selectOption("manual");
@@ -414,7 +504,7 @@ test("image compression falls back to DOM image decoding and Canvas", async ({ p
   });
   await create(page, "Canvas fallback");
   await choose(page, "fallback.png", "image/png", { width: 2700 });
-  const dialog = page.getByRole("dialog", { name: "图片需要压缩才能插入" });
+  const dialog = page.getByRole("dialog", { name: "选择图片质量" });
   await dialog.getByRole("button", { name: "压缩并插入" }).click();
   await page.getByRole("button", { name: "发送消息" }).click();
   const preview = page.getByRole("log").getByRole("img");
@@ -459,11 +549,14 @@ test("meeting tiles and chat use the viewport at desktop, tablet and phone sizes
     await expect(page.locator(".member-card")).toHaveCount(count);
     expect(await page.locator(".member-card").evaluateAll(tiles => tiles.every(tile => tile.getBoundingClientRect().width <= 220))).toBe(true);
   }
-  for (const [width, height] of [[1280, 800], [1440, 900], [1920, 1080], [1024, 768], [390, 844]]) {
+  for (const [width, height] of [[1280, 800], [1440, 900], [1920, 1080], [1024, 768], [768, 1024], [390, 844], [360, 740]]) {
     await page.setViewportSize({ width, height });
     for (const colorScheme of ["light", "dark"] as const) {
-      await page.emulateMedia({ colorScheme });
+      const toggle = page.getByRole("button", { name: "深色模式" });
+      if ((await toggle.getAttribute("aria-pressed")) !== String(colorScheme === "dark")) await toggle.click();
       await expect(page.locator("html")).toHaveAttribute("data-theme", colorScheme);
+      if (width <= 810) await expect.poll(() => page.locator(".room-chat-content").evaluate(content =>
+        Math.round(content.getBoundingClientRect().top))).toBeGreaterThanOrEqual(height - 1);
       const sizing = await page.evaluate(() => {
         const get = (selector: string) => document.querySelector<HTMLElement>(selector)!;
         const stage = get(".stage").getBoundingClientRect();
@@ -484,7 +577,8 @@ test("meeting tiles and chat use the viewport at desktop, tablet and phone sizes
       expect(sizing.gridOverflow).toBeLessThanOrEqual(sizing.gridWidth);
       expect(sizing.logScroll).toBeGreaterThan(sizing.log);
       expect(Math.abs(sizing.chat.bottom - sizing.composer)).toBeLessThan(3);
-      expect(sizing.tiles.every(tile => tile.width <= 220 && tile.height >= 120 && tile.height <= 180)).toBe(true);
+      const minTileHeight = sizing.stage.width <= 430 ? 94 : 120;
+      expect(sizing.tiles.every(tile => tile.width <= 220 && tile.height >= minTileHeight && tile.height <= 180)).toBe(true);
       if (width > 810) {
         expect(sizing.stage.width).toBeGreaterThan(sizing.chat.width);
         expect(Math.abs(sizing.stage.bottom - sizing.chat.bottom)).toBeLessThan(2);
@@ -492,7 +586,10 @@ test("meeting tiles and chat use the viewport at desktop, tablet and phone sizes
         if (height > 1000) expect(sizing.log).toBeGreaterThan(530);
       } else {
         expect(sizing.stage.bottom).toBeLessThan(sizing.chat.top);
-        expect(Math.abs(sizing.stage.width - sizing.chat.width)).toBeLessThan(2);
+        expect(sizing.stage.bottom - sizing.stage.top).toBeGreaterThan(height * 0.35);
+        expect(sizing.chat.width).toBeGreaterThanOrEqual(sizing.stage.width);
+        await expect(page.getByRole("button", { name: "展开聊天抽屉" })).toHaveAttribute("aria-expanded", "false");
+        await expect(page.getByRole("log", { name: "聊天记录" })).toHaveCount(0);
       }
     }
   }

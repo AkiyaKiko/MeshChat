@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { imageDigest, memeLimits, needsCompression, safeImageLabel, type PreparedImage } from '../rtc/imageFiles'
+import { imageDigest, memeLimits, needsCompression, originalMemeLimits, safeImageLabel, type PreparedImage } from '../rtc/imageFiles'
 
 export type CustomEmoji = PreparedImage & { id: string; name: string; digest: string; createdAt: number }
 export type EmojiChoice = { type: 'unicode'; emoji: string } | { type: 'custom'; customEmojiId: string }
@@ -89,12 +89,12 @@ export async function refreshEmojis() {
 
 export function memeCapacity(items: readonly Pick<CustomEmoji, 'size'>[], incomingSize = 1) {
   if (items.length >= memeLimits.count) return '自定义 Meme 已达 40 个，请先删除一个。'
-  if (items.reduce((bytes, item) => bytes + item.size, incomingSize) > memeLimits.storage) return '本地 Meme 已达 4 MB，请先删除部分图片。'
+  if (items.reduce((bytes, item) => bytes + item.size, incomingSize) > memeLimits.storage) return '本地 Meme 已达 256 MB，请先删除部分图片。'
 }
 
 export async function saveMeme(image: PreparedImage, name: string, signal?: AbortSignal) {
-  if (needsCompression(image, memeLimits) || image.blob.size !== image.size || image.blob.type !== image.mimeType) {
-    throw new Error('无法将 Meme 压缩到 128 KB 以内。')
+  if (needsCompression(image, originalMemeLimits) || image.blob.size !== image.size || image.blob.type !== image.mimeType) {
+    throw new Error('原始 Meme 不能超过 128 MB 或 4096 像素。')
   }
   const digest = await imageDigest(image.blob)
   signal?.throwIfAborted()

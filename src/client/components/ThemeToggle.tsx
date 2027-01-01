@@ -5,7 +5,6 @@ import { Button } from "./ui/Button";
 
 type Theme = "light" | "dark";
 const themeKey = "meshchat.theme";
-const systemQuery = "(prefers-color-scheme: dark)";
 
 function readPreference(): Theme | null {
   try {
@@ -19,19 +18,14 @@ function readPreference(): Theme | null {
 export function ThemeToggle() {
   const { t } = useI18n();
   const [preference, setPreference] = useState(readPreference);
-  const [systemDark, setSystemDark] = useState(() => matchMedia(systemQuery).matches);
-  const dark = preference ? preference === "dark" : systemDark;
+  const dark = preference !== "light";
 
   useEffect(() => {
-    const media = matchMedia(systemQuery);
-    const onSchemeChange = (event: MediaQueryListEvent) => setSystemDark(event.matches);
     const onStorage = (event: StorageEvent) => {
       if (event.key === themeKey || event.key === null) setPreference(readPreference());
     };
-    media.addEventListener("change", onSchemeChange);
     window.addEventListener("storage", onStorage);
     return () => {
-      media.removeEventListener("change", onSchemeChange);
       window.removeEventListener("storage", onStorage);
     };
   }, []);

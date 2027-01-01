@@ -1,7 +1,9 @@
-import { audioEffects, type AudioDiagnostics, type AudioProcessingIssue, type AudioProcessingMode, type GateDiagnostics, type MeshSettings } from './types';
+import { audioEffects, type AudioDiagnostics, type AudioProcessingIssue, type AudioProcessingMode, type GateDiagnostics, type MeshSettings, type PeerGain } from './types';
 import { DenoiseError, DenoiseNode, RNNOISE_SAMPLE_RATE } from './denoise';
 import { rmsToDbfs, signalRms, VoiceActivityDetector } from './voiceActivity';
 import { logger, type DebugDetails } from '../state/debug';
+import { connectCaptionTap, loadCaptionTap } from './captionAudio';
+import { automaticGain, manualGain, smoothGain } from './gain';
 
 type SinkContext = AudioContext & { setSinkId?: (id: string) => Promise<void> };
 const membershipTones = { join: [523.25, 783.99], leave: [659.25, 440] };
@@ -11,16 +13,13 @@ interface RemoteAudio {
   activity: VoiceActivityDetector;
   gain: GainNode;
   element: HTMLAudioElement;
+  tap?: () => void;
 }
 
 function readRms(analyser: AnalyserNode | undefined, samples: Float32Array<ArrayBuffer>) {
   if (!analyser) return 0;
   analyser.getFloatTimeDomainData(samples);
   return signalRms(samples);
-}
-
-function unit(value: number) {
-  return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 1;
 }
 
 export class RoomAudio {
@@ -32,11 +31,13 @@ export class RoomAudio {
   private sink?: HTMLAudioElement;
   private input?: MediaStream;
   private source?: MediaStreamAudioSourceNode;
+  private rawInput?: AnalyserNode;
+  private inputGain?: GainNode;
   private gain?: GainNode;
   private analyser?: AnalyserNode;
   private destination?: MediaStreamAudioDestinationNode;
   private remotes = new Map<string, RemoteAudio>();
-  private volumes = new Map<string, number>();
+  private volumes = new Map<string, PeerGain>();
   private samples = new Float32Array(512);
   private inputActivity = new VoiceActivityDetector();
   private captureRequest?: AbortController;
@@ -45,6 +46,12 @@ export class RoomAudio {
   private gateLoading?: Promise<void>;
   private gateAttempted = false;
   private nextMeterLog = 0;
+  private captionContext?: AudioContext;
+  private captionModuleReady = false;
+  /** Participant id of the local microphone, used to label the speaker's own caption line. */
+  captionSelfId: string | null = null;
+  private captionSelfTap?: () => void;
+  private captionSink: ((id: string, samples: Float32Array) => void) | null = null;
   private processing: AudioDiagnostics = { mode: 'standard', status: 'standard', rnnoise: false, rms: 0, peak: 0, clipping: false };
   private requestedMute = false;
   private pushActive = false;
@@ -67,12 +74,16 @@ export class RoomAudio {
   get diagnostics() { return { ...this.processing, sampleRate: this.context?.sampleRate }; }
   sampleInput(now: number) {
     if (this.muted && !this.monitoring) { this.inputActivity.reset(); return 0; }
-    const volume = unit(this.settings.inputVolume);
-    const rms = readRms(this.analyser, this.samples) * volume;
+    if (this.settings.inputGainMode === 'auto' && this.inputGain) {
+      const raw = readRms(this.rawInput, this.samples);
+      const next = automaticGain(raw, this.samples);
+      smoothGain(this.inputGain, next, next < this.inputGain.gain.value ? 0.02 : 0.25);
+    }
+    const rms = readRms(this.analyser, this.samples);
     let peak = 0;
     for (const sample of this.samples) if (Number.isFinite(sample)) peak = Math.max(peak, Math.abs(sample));
     this.processing.rms = rms;
-    this.processing.peak = peak * volume;
+    this.processing.peak = peak;
     this.processing.clipping = this.processing.peak >= 0.999;
     if (this.muted) this.inputActivity.reset();
     else this.inputActivity.update(rmsToDbfs(rms), now);
@@ -85,7 +96,13 @@ export class RoomAudio {
   isSpeaking(id: string, now: number) {
     const remote = this.remotes.get(id);
     if (!remote) return false;
-    const dbfs = rmsToDbfs(readRms(remote.analyser, this.samples));
+    const rms = readRms(remote.analyser, this.samples);
+    const override = this.volumes.get(id);
+    if (override === 'auto' || (override === undefined && this.settings.outputGainMode === 'auto')) {
+      const next = automaticGain(rms, this.samples);
+      smoothGain(remote.gain, next, next < remote.gain.gain.value ? 0.02 : 0.25);
+    }
+    const dbfs = rmsToDbfs(rms);
     return remote.activity.update(dbfs, now);
   }
 
@@ -104,7 +121,7 @@ export class RoomAudio {
     this.context = ctx;
     logger.info('audio', 'AudioContext created', { sampleRate: ctx.sampleRate });
     this.output = ctx.createGain();
-    this.output.gain.value = this.deafened ? 0 : unit(this.settings.outputVolume);
+    this.output.gain.value = this.deafened ? 0 : 1;
     if (!ctx.setSinkId && 'setSinkId' in HTMLMediaElement.prototype) {
       const sinkNode = ctx.createMediaStreamDestination();
       this.playback = sinkNode;
@@ -252,6 +269,8 @@ export class RoomAudio {
 
   private replaceInput(ctx: AudioContext, input: MediaStream, physicalTrack: MediaStreamTrack, enhancer?: DenoiseNode) {
     const source = ctx.createMediaStreamSource(input);
+    const rawInput = ctx.createAnalyser();
+    const inputGain = ctx.createGain();
     const gain = ctx.createGain();
     const analyser = ctx.createAnalyser();
     this.destination ??= ctx.createMediaStreamDestination();
@@ -263,17 +282,22 @@ export class RoomAudio {
       this.changed();
     };
     this.source = source;
+    this.rawInput = rawInput;
+    this.inputGain = inputGain;
     this.gain = gain;
     this.analyser = analyser;
     this.enhancer = enhancer;
-    gain.gain.value = unit(this.settings.inputVolume);
+    inputGain.gain.value = this.settings.inputGainMode === 'auto' ? 1 : manualGain(this.settings.inputVolume);
+    rawInput.fftSize = this.samples.length;
     analyser.fftSize = this.samples.length;
-    if (enhancer) source.connect(enhancer.node);
-    const processed = enhancer?.node ?? source;
+    source.connect(rawInput).connect(inputGain);
+    if (enhancer) inputGain.connect(enhancer.node);
+    const processed = enhancer?.node ?? inputGain;
     processed.connect(analyser);
     if (this.gate) processed.connect(this.gate).connect(gain);
     else processed.connect(gain);
     gain.connect(this.destination);
+    if (this.captionSink) this.tapCaptionSelf(ctx, processed);
     if (this.monitoring) {
       const monitor = this.localMonitor(ctx);
       if (monitor) gain.connect(monitor);
@@ -286,6 +310,8 @@ export class RoomAudio {
     const track = this.track;
     if (track) track.enabled = !muted;
     for (const t of this.input?.getTracks() ?? []) t.enabled = !muted || this.monitoring;
+    if (muted) this.releaseCaptionSelf();
+    else if (this.captionSink && this.context && this.inputGain) this.tapCaptionSelf(this.context, this.enhancer?.node ?? this.inputGain);
   }
 
   setMonitor(enabled: boolean) {
@@ -307,7 +333,7 @@ export class RoomAudio {
     if (!this.playback) return;
     if (!this.monitor) {
       this.monitor = context.createGain();
-      this.monitor.gain.value = unit(this.settings.outputVolume) * 0.5;
+      this.monitor.gain.value = this.previewVolume * 0.5;
       this.monitor.connect(this.playback);
     }
     return this.monitor;
@@ -343,13 +369,13 @@ export class RoomAudio {
             this.changed();
           };
           node.onprocessorerror = () => {
-            const processed = this.enhancer?.node ?? this.source;
+            const processed = this.enhancer?.node ?? this.inputGain;
             if (processed && this.gain) { processed.disconnect(node); processed.connect(this.gain); }
             this.disposeGate();
             this.gateTrouble();
             this.changed();
           };
-          const processed = this.enhancer?.node ?? this.source;
+          const processed = this.enhancer?.node ?? this.inputGain;
           if (processed && this.gain) { processed.disconnect(this.gain); processed.connect(node).connect(this.gain); }
         } catch {
           if (!this.closed && this.settings.noiseGateMode !== 'off') this.gateTrouble();
@@ -383,7 +409,7 @@ export class RoomAudio {
   }
   setDeafened(value: boolean) {
     this.deafened = value;
-    if (this.output) this.output.gain.value = value ? 0 : unit(this.settings.outputVolume);
+    if (this.output) this.output.gain.value = value ? 0 : 1;
     this.changed();
   }
 
@@ -395,7 +421,8 @@ export class RoomAudio {
   }
   private playCue(frequencies: number[]) {
     const { context, output } = this;
-    if (this.deafened || !unit(this.settings.outputVolume) || !output || context?.state !== 'running') return 0;
+    const volume = this.previewVolume;
+    if (this.deafened || !volume || !output || context?.state !== 'running') return 0;
     const start = Math.max(context.currentTime, this.nextCueAt);
     // Keep rapid room changes from queuing sounds long after they occurred.
     if (start - context.currentTime > 0.4) return 0;
@@ -406,7 +433,7 @@ export class RoomAudio {
       tone.type = 'triangle';
       tone.frequency.setValueAtTime(frequency, at);
       envelope.gain.setValueAtTime(0.001, at);
-      envelope.gain.exponentialRampToValueAtTime(0.115, at + 0.012);
+      envelope.gain.exponentialRampToValueAtTime(0.115 * volume, at + 0.012);
       envelope.gain.exponentialRampToValueAtTime(0.001, at + 0.12);
       tone.connect(envelope).connect(output);
       tone.onended = () => { tone.disconnect(); envelope.disconnect(); };
@@ -416,18 +443,35 @@ export class RoomAudio {
     this.nextCueAt = start + (frequencies.length - 1) * 0.105 + 0.14;
     return Math.ceil((this.nextCueAt - context.currentTime) * 1000);
   }
-  peerVolume(id: string) { return this.volumes.get(id) ?? 1; }
-  setPeerVolume(id: string, value: number) {
-    this.volumes.set(id, unit(value));
+  private get previewVolume() {
+    return this.settings.outputGainMode === 'auto' ? 1 : manualGain(this.settings.outputVolume);
+  }
+
+  peerVolume(id: string) { return this.volumes.get(id); }
+  private initialPeerGain(id: string) {
+    const override = this.volumes.get(id);
+    return override === 'auto' ? 1 : override ?? this.previewVolume;
+  }
+
+  setPeerVolume(id: string, value: PeerGain | undefined) {
+    if (value === undefined) this.volumes.delete(id);
+    else this.volumes.set(id, value === 'auto' ? value : manualGain(value));
     const remote = this.remotes.get(id);
-    if (remote) remote.gain.gain.value = unit(value);
+    if (remote) smoothGain(remote.gain, this.initialPeerGain(id));
   }
 
   async configure(settings: MeshSettings) {
     const previous = this.settings;
     this.settings = settings;
-    if (this.gain) this.gain.gain.value = unit(settings.inputVolume);
-    if (this.monitor) this.monitor.gain.value = unit(settings.outputVolume) * 0.5;
+    if (this.inputGain && (settings.inputGainMode === 'manual' || previous.inputGainMode !== settings.inputGainMode)) {
+      smoothGain(this.inputGain, settings.inputGainMode === 'auto' ? 1 : manualGain(settings.inputVolume));
+    }
+    if (this.monitor) smoothGain(this.monitor, this.previewVolume * 0.5);
+    for (const [id, remote] of this.remotes) {
+      if (!this.volumes.has(id) && (settings.outputGainMode === 'manual' || previous.outputGainMode !== settings.outputGainMode)) {
+        smoothGain(remote.gain, this.previewVolume);
+      }
+    }
     this.setDeafened(this.deafened);
     this.applyMute();
     if (this.context && previous.outputDevice !== settings.outputDevice) await this.selectOutput(settings.outputDevice);
@@ -455,22 +499,66 @@ export class RoomAudio {
     const analyser = ctx.createAnalyser();
     analyser.fftSize = this.samples.length;
     const gain = ctx.createGain();
-    gain.gain.value = this.volumes.get(id) ?? 1;
+    gain.gain.value = this.initialPeerGain(id);
     source.connect(analyser);
     analyser.connect(gain);
     gain.connect(this.output!);
-    this.remotes.set(id, { source, analyser, activity: new VoiceActivityDetector(), gain, element });
+    const remote: RemoteAudio = { source, analyser, activity: new VoiceActivityDetector(), gain, element };
+    if (this.captionSink) this.tapCaption(ctx, id, source, remote);
+    this.remotes.set(id, remote);
     this.resume();
   }
   detach(id: string) {
     const remote = this.remotes.get(id);
     if (!remote) return;
+    remote.tap?.();
     remote.source.disconnect();
     remote.analyser.disconnect();
     remote.gain.disconnect();
     remote.element.pause();
     remote.element.srcObject = null;
     this.remotes.delete(id);
+  }
+
+  /** Live-caption audio taps: 16 kHz mono PCM per speaker, fed to the tinyasr worker. */
+  setCaptionSink(sink: ((id: string, samples: Float32Array) => void) | null) {
+    this.captionSink = sink;
+    if (!sink) {
+      this.releaseCaptionSelf();
+      for (const remote of this.remotes.values()) {
+        remote.tap?.();
+        remote.tap = undefined;
+      }
+      return;
+    }
+    const ctx = this.graph();
+    if (this.captionContext !== ctx) {
+      this.captionContext = ctx;
+      this.captionModuleReady = false;
+    }
+    void loadCaptionTap(ctx).then(() => {
+      if (this.closed || this.context !== ctx || !this.captionSink) return;
+      this.captionModuleReady = true;
+      for (const [id, remote] of this.remotes) this.tapCaption(ctx, id, remote.source, remote);
+      if (this.inputGain) this.tapCaptionSelf(ctx, this.enhancer?.node ?? this.inputGain);
+    }).catch(() => {
+      logger.warn('audio', 'Caption tap worklet unavailable');
+    });
+  }
+  private tapCaption(ctx: AudioContext, id: string, source: MediaStreamAudioSourceNode, remote: RemoteAudio) {
+    if (!this.captionModuleReady || this.captionContext !== ctx || remote.tap) return;
+    remote.tap = connectCaptionTap(ctx, source, samples => this.captionSink?.(id, samples));
+  }
+  private tapCaptionSelf(ctx: AudioContext, source: AudioNode) {
+    if (this.muted || !this.captionModuleReady || this.captionContext !== ctx || this.captionSelfTap || !this.captionSelfId) return;
+    const id = this.captionSelfId;
+    this.captionSelfTap = connectCaptionTap(ctx, source, samples => {
+      if (!this.muted) this.captionSink?.(id, samples);
+    });
+  }
+  private releaseCaptionSelf() {
+    this.captionSelfTap?.();
+    this.captionSelfTap = undefined;
   }
   private resetInputMeter() {
     this.inputActivity.reset();
@@ -479,7 +567,10 @@ export class RoomAudio {
   }
   private releaseInput(reuse?: DenoiseNode) {
     this.resetInputMeter();
+    this.releaseCaptionSelf();
     this.source?.disconnect();
+    this.rawInput?.disconnect();
+    this.inputGain?.disconnect();
     this.gain?.disconnect();
     this.analyser?.disconnect();
     this.gate?.disconnect();
@@ -491,6 +582,7 @@ export class RoomAudio {
       track.stop();
     }
     this.input = this.source = this.gain = this.analyser = undefined;
+    this.rawInput = this.inputGain = undefined;
   }
   close(withLeaveSound = false) {
     const leaveSoundMs = withLeaveSound ? this.playMembershipSound('leave') : 0;

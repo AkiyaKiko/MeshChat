@@ -1,4 +1,4 @@
-import { AudioLines, DoorOpen, LayoutGrid, LogOut, Mic, MicOff, Settings2, UsersRound, Volume2, VolumeX } from 'lucide-react'
+import { DoorOpen, LayoutGrid, LogOut, Mic, MicOff, Settings2, UsersRound, Volume2, VolumeX } from 'lucide-react'
 import type { MeshChat } from '../state/useMeshChat'
 import { useI18n } from '../i18n'
 import { roomStatusText } from './connectionLabels'
@@ -13,7 +13,7 @@ export function WorkspaceSidebar({ app, view, lobby, room, settings, leave }: {
   const speakers = t(app.media.deafened ? '恢复扬声器' : '静音扬声器')
   return <aside className="sidebar">
     <a href="/" className="brand" onClick={event => { event.preventDefault(); lobby() }}>
-      <span className="brand-icon"><AudioLines size={23} /></span><span>MeshChat<small>{t('点对点语音')}</small></span>
+      <img className="brand-icon" src="/meshchat.svg" width={34} height={34} alt="" /><span>MeshChat<small>{t('点对点语音')}</small></span>
     </a>
     <nav aria-label={t('主导航')}><p>{t('工作区')}</p>
       <button aria-current={current('lobby')} onClick={lobby}><LayoutGrid size={18} />{t('语音大厅')}</button>

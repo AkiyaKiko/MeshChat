@@ -1,8 +1,9 @@
 import { useI18n } from "../i18n";
 import { useEffect, useRef, useState } from "react";
-import { AudioLines, Bell, Bug, Network, ShieldCheck } from "lucide-react";
+import { AudioLines, Bell, Bug, Captions, Network, ShieldCheck } from "lucide-react";
 import type { MeshChat } from "../state/useMeshChat";
-import { bitrateRange, type AudioProcessingMode, type BitrateMode, type MeshSettings } from "../rtc/types";
+import { bitrateRange, type AsrLang, type AsrThreads, type AudioProcessingMode, type BitrateMode, type MeshSettings } from "../rtc/types";
+import { asrLangNames, downloadModel, speechModel } from "../rtc/asrModels";
 import { customTurnServer } from "../rtc/turn";
 import { desktopPermission, requestDesktopPermission } from "../state/notifications";
 import type { SettingsTab } from "../state/navigation";
@@ -11,14 +12,24 @@ import { policyName } from "./connectionLabels";
 import { Button } from "./ui/Button";
 import { AudioProcessing } from './AudioProcessing';
 import { MicrophoneTest } from './MicrophoneTest';
+import { CaptionHistorySettings, CaptionMicrophoneTest, CaptionModelManager } from './CaptionSettings';
 
 function Toggle({ label, checked, change, disabled }: { label: string; checked: boolean; change(v: boolean): void; disabled?: boolean }) {
   return <label className="toggle-line"><span>{label}</span><input type="checkbox" role="switch" disabled={disabled} checked={checked} onChange={e => change(e.target.checked)} /></label>;
 }
 
-function Volume({ label, value, change }: { label: string; value: number; change(v: number): void }) {
-  return <label className="range-row"><span>{label}<small>{Math.round(value * 100)}%</small></span>
-    <input type="range" min="0" max="100" value={Math.round(value * 100)} onChange={e => change(Number(e.target.value) / 100)} /></label>;
+function Volume({ label, value, mode, change, changeMode }: {
+  label: string; value: number; mode: MeshSettings["inputGainMode"]; change(v: number): void; changeMode(mode: MeshSettings["inputGainMode"]): void;
+}) {
+  const { t } = useI18n();
+  return <div className="form-stack">
+    <label>{label}<select value={mode} onChange={e => changeMode(e.currentTarget.value === "auto" ? "auto" : "manual")}>
+      <option value="manual">{t("手动 · 最高 300%")}</option>
+      <option value="auto">{t("自动 · 最高 200%")}</option>
+    </select></label>
+    {mode === "manual" && <label className="range-row"><span>{label}<small>{Math.round(value * 100)}%</small></span>
+      <input type="range" min="0" max="300" value={Math.round(value * 100)} onChange={e => change(e.currentTarget.valueAsNumber / 100)} /></label>}
+  </div>;
 }
 
 const permissionLabel = {
@@ -107,7 +118,7 @@ export function Settings({ app, tab, onTab }: { app: MeshChat; tab: SettingsTab;
   const deviceOptions = (kind: MediaDeviceKind) => devices.filter(d => d.kind === kind && d.deviceId && d.deviceId !== "default").map((d, i) => <option value={d.deviceId} key={d.deviceId}>{d.label || t("设备 {count}", { count: i + 1 })}</option>);
   return <main className="main settings-page">
     <header className="page-heading"><h1>{t("设置")}</h1></header>
-    <nav className="settings-tabs" aria-label={t("设置分类")}>{([["audio",t("音频"),AudioLines],["network",t("网络"),Network],["notifications",t("通知"),Bell],["privacy",t("隐私"),ShieldCheck],["debug",t("调试"),Bug]] as const).map(([id,label,Icon]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => { onTab(id); setFeedback(""); }}><Icon size={16} /><span>{label}</span></button>)}</nav>
+    <nav className="settings-tabs" aria-label={t("设置分类")}>{([["audio",t("音频"),AudioLines],["captions",t("字幕"),Captions],["network",t("网络"),Network],["notifications",t("通知"),Bell],["privacy",t("隐私"),ShieldCheck],["debug",t("调试"),Bug]] as const).map(([id,label,Icon]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => { onTab(id); setFeedback(""); }}><Icon size={16} /><span>{label}</span></button>)}</nav>
     <form className="form-stack settings-panel" onSubmit={async e => { e.preventDefault(); if (!validateTurn()) { onTab("network"); return; } setWorking(true); try { await app.updateSettings(draft); pushToast({ type: "success", title: t("设置已保存。") }); } catch { /* RoomClient reports the error globally. */ } finally { if (mounted.current) setWorking(false); } }}>
       {tab === "audio" && <>
         <div className="field-pair"><label>{t("麦克风")}<select value={draft.inputDevice} onChange={e => edit("inputDevice", e.target.value)}><option value="">{t("系统默认")}</option>{deviceOptions("audioinput")}</select></label>
@@ -116,11 +127,14 @@ export function Settings({ app, tab, onTab }: { app: MeshChat; tab: SettingsTab;
           setDraft(current => ({ ...current, noiseGateMode, noiseGateThresholdDbfs }));
           void app.updateSettings({ ...app.settings, noiseGateMode, noiseGateThresholdDbfs }).catch(() => {});
         }} />
-        <div className="field-pair"><Volume label={t("输入音量")} value={draft.inputVolume} change={v => edit("inputVolume", v)} /><Volume label={t("输出音量")} value={draft.outputVolume} change={v => edit("outputVolume", v)} /></div>
+        <div className="field-pair">
+          <Volume label={t("输入音量")} mode={draft.inputGainMode} value={draft.inputVolume} change={v => edit("inputVolume", v)} changeMode={mode => edit("inputGainMode", mode)} />
+          <Volume label={t("输出音量")} mode={draft.outputGainMode} value={draft.outputVolume} change={v => edit("outputVolume", v)} changeMode={mode => edit("outputGainMode", mode)} />
+        </div>
         <AudioProcessing mode={draft.audioProcessingMode} audio={app.mesh ? app.media.audio : undefined}
           busy={working} change={value => void changeAudioMode(value)} />
         <div className="toggle-group">{([
-          ["echoCancellation", t("回声消除")], ["noiseSuppression", t("噪声抑制")], ["autoGainControl", t("自动增益")],
+          ["echoCancellation", t("回声消除")], ["noiseSuppression", t("噪声抑制")], ["autoGainControl", t("浏览器原生自动增益")],
           ["pushToTalk", t("按住说话（空格键）")], ["membershipSounds", t("成员进出提示音")],
         ] as const).map(([key, label]) => {
           const enhancedNS = key === "noiseSuppression" && draft.audioProcessingMode === "enhanced";
@@ -136,7 +150,33 @@ export function Settings({ app, tab, onTab }: { app: MeshChat; tab: SettingsTab;
         </label>
         <p className="form-note">{t("上限按成员限制 Opus 音频发送。实际码率取决于网络和浏览器编码器，可能更低。")} {t("自适应会按网络状况降低码率。提高上限可能增加多人房间的总上行带宽。")}</p>
       </>}
+      {tab === "captions" && <>
+        <p className="form-note">{t("字幕可在房间内开启，语音在本机识别。")}</p>
+        <div className="field-pair">
+          <label>{t("识别语言")}<select value={draft.asrLang} onChange={e => {
+            const lang = e.currentTarget.value as AsrLang;
+            edit("asrLang", lang);
+            if (lang !== "auto") void downloadModel(speechModel(lang)).catch(() => {});
+          }}>
+            {(Object.keys(asrLangNames) as AsrLang[]).map(lang => <option key={lang} value={lang}>{lang === 'auto' ? t('自动检测') : asrLangNames[lang]}</option>)}
+          </select></label>
+          <label>{t("推理线程")}<select value={draft.asrThreads} onChange={e => edit("asrThreads", e.target.value as AsrThreads)}>
+            <option value="single">{t("单线程")}</option>
+            <option value="multi" disabled={!globalThis.crossOriginIsolated}>{t("多线程（更快，需跨源隔离）")}</option>
+          </select></label>
+        </div>
+        {draft.asrLang === 'auto' && <p className="form-note">{t("自动检测每位说话人的中、英、日语，按需下载识别模型。")}</p>}
+        <div className="caption-settings-grid">
+          <CaptionModelManager />
+          <CaptionMicrophoneTest key={JSON.stringify([draft.asrLang, draft.asrThreads, draft.inputDevice, draft.inputGainMode, draft.inputVolume, draft.audioProcessingMode])} options={draft} />
+        </div>
+        <CaptionHistorySettings />
+      </>}
       {tab === "network" && <>
+        <Toggle label={t("在底部显示实时上下行")} checked={draft.showNetworkRates} change={value => edit("showNetworkRates", value)} />
+        <label>{t("网速采样间隔")}<input type="number" min="0.5" max="30" step="0.5" required
+          value={draft.networkIntervalMs / 1000} disabled={!draft.showNetworkRates}
+          onChange={e => { if (e.currentTarget.validity.valid) edit("networkIntervalMs", Math.round(e.currentTarget.valueAsNumber * 1000)); }} /></label>
         <label>{t("直连失败时")}<select value={draft.relayPolicy} onChange={e => edit("relayPolicy",e.target.value as MeshSettings["relayPolicy"])}>{Object.entries(policyName).map(([id,name]) => <option key={id} value={id}>{t(name)}</option>)}</select></label>
         <p className="form-note"><strong>{t("自定义 TURN")}</strong><br />{t("未填写自定义 TURN 地址时，只会尝试直连。")}</p>
         <label>{t("TURN 地址")}<input autoComplete="off" placeholder="turn:turn.example.com:3478, turns:turn.example.com:5349" value={draft.turnUrl} onChange={e => edit("turnUrl",e.target.value)} /></label>
@@ -149,7 +189,16 @@ export function Settings({ app, tab, onTab }: { app: MeshChat; tab: SettingsTab;
         }}>{t("应用并测试 TURN")}</Button> : <p className="form-note">{t("加入房间后可测试 TURN 服务，并查看每位成员的 IPv4、IPv6 或中继连接状态。")}</p>}
       </>}
       {tab === "notifications" && <NotificationSettings settings={draft} onEdit={edit} />}
-      {tab === "privacy" && <><Toggle label={t("向新成员共享最近聊天记录")} checked={draft.shareHistory} change={v => edit("shareHistory",v)} /><p className="form-note">{t("新成员会向在线成员请求最近 100 条消息。消息只保存在当前页面内存中，离开后清除。")}</p></>}
+      {tab === "privacy" && <><Toggle label={t("向新成员共享最近聊天记录")} checked={draft.shareHistory} change={v => edit("shareHistory",v)} />
+        <label>{t("历史消息条数上限")}<input type="number" min="0" max="100" required disabled={!draft.shareHistory}
+          value={draft.historyMessageLimit} onChange={e => { if (e.currentTarget.validity.valid) edit("historyMessageLimit", e.currentTarget.valueAsNumber); }} /></label>
+        <label>{t("历史附件预算")}<select disabled={!draft.shareHistory} value={draft.historyBudgetMB < 0 ? "auto" : "manual"}
+          onChange={e => edit("historyBudgetMB", e.currentTarget.value === "auto" ? -1 : 32)}>
+          <option value="auto">{t("按 Mesh 带宽自动调整")}</option><option value="manual">{t("手动")}</option>
+        </select></label>
+        {draft.historyBudgetMB >= 0 && <label>{t("历史附件上限（MB）")}<input type="number" min="0" max="1024" required disabled={!draft.shareHistory}
+          value={draft.historyBudgetMB} onChange={e => { if (e.currentTarget.validity.valid) edit("historyBudgetMB", e.currentTarget.valueAsNumber); }} /></label>}
+        <p className="form-note">{t("新成员可同步最近 100 条消息。附件大小受预算限制，估算不可用时使用 2 MB。")}</p></>}
       {tab === "debug" && <><Toggle label={t("启用调试日志")} checked={draft.debugMode} change={debugMode => {
         edit("debugMode", debugMode);
         void app.updateSettings({ ...app.settings, debugMode }).catch(() => {});

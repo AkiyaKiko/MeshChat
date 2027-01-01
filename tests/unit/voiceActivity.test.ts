@@ -72,7 +72,8 @@ class TestNode {
   outputs = new Set<TestNode>();
   connect(target: TestNode) { this.outputs.add(target); return target; }
   disconnect(target?: TestNode) { if (target) this.outputs.delete(target); else this.outputs.clear(); }
-  gain = { value: 1 };
+  context = { currentTime: 0 };
+  gain = { value: 1, setTargetAtTime: (value: number) => { this.gain.value = value; } };
 }
 
 class TestAnalyser extends TestNode {
@@ -129,7 +130,7 @@ describe('room voice activity', () => {
       room.attach('first', new TestTrack() as unknown as MediaStreamTrack);
       room.attach('second', new TestTrack() as unknown as MediaStreamTrack);
       const track = room.track;
-      const [local, first, second] = analysers;
+      const [, local, first, second] = analysers;
       local.amplitude = first.amplitude = 0.02;
       second.amplitude = 0.002;
       const sample = (now: number) => {
@@ -159,6 +160,33 @@ describe('room voice activity', () => {
       expect(sample(1200)).toEqual([false, false, false]);
       expect(capture).toHaveBeenCalledOnce();
       expect(contexts).toHaveBeenCalledOnce();
+    } finally { room.close(); }
+  });
+
+  it('applies automatic gain upstream and lets a peer override or inherit global playback gain', async () => {
+    const { analysers, gains, capture } = setup();
+    const settings = { ...defaultSettings, inputGainMode: 'auto', outputGainMode: 'auto' } as const;
+    const room = new RoomAudio(settings, () => {});
+    try {
+      await room.capture();
+      room.attach('first', new TestTrack() as unknown as MediaStreamTrack);
+      const [raw, , incoming] = analysers;
+      const microphoneGain = [...raw.outputs][0];
+      const outputGain = [...incoming.outputs][0];
+      raw.amplitude = incoming.amplitude = 0.035;
+      room.sampleInput(0);
+      room.isSpeaking('first', 0);
+      expect(microphoneGain.gain.value).toBe(2);
+      expect(outputGain.gain.value).toBe(2);
+      room.setPeerVolume('first', 3);
+      room.isSpeaking('first', 100);
+      expect(outputGain.gain.value).toBe(3);
+      room.setPeerVolume('first', undefined);
+      await room.configure({ ...settings, inputGainMode: 'manual', inputVolume: 3, outputGainMode: 'manual', outputVolume: 2.5 });
+      expect(microphoneGain.gain.value).toBe(3);
+      expect(outputGain.gain.value).toBe(2.5);
+      expect(gains[0].gain.value).toBe(1);
+      expect(capture).toHaveBeenCalledOnce();
     } finally { room.close(); }
   });
 

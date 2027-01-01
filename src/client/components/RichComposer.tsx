@@ -3,7 +3,8 @@ import { createPortal } from 'react-dom'
 import { ImagePlus, Send } from 'lucide-react'
 import { useI18n } from '../i18n'
 import { chatLimits, segmentText, validSegments, type ComposerSegment } from '../rtc/chatSegments'
-import { compressImage, inspectImage, needsCompression, type PreparedImage } from '../rtc/imageFiles'
+import { compressImage, inspectMedia, isVideo, type PreparedImage } from '../rtc/imageFiles'
+import { compressVideo } from '../rtc/videoCompression'
 import type { MeshTransport } from '../rtc'
 import type { CustomEmoji } from '../state/customEmojis'
 import { pushToast } from '../state/toasts'
@@ -15,7 +16,7 @@ import { Button } from './ui/Button'
 type Picture = Extract<ComposerSegment, { type: 'image' }>
 type Token = { part: Picture; url: string }
 type Preparation = { files: PreparedImage[]; range: Range; controller: AbortController }
-const limitMessage = '每条消息最多 2000 个字符、4 张图片，图片合计最多 4 MB。'
+const limitMessage = '每条消息最多 2000 个字符、4 个附件，附件合计最多 1024 MB。'
 
 function readDraft(root: Node, tokens: Map<string, Token>) {
   const parts: ComposerSegment[] = []
@@ -82,6 +83,8 @@ export function RichComposer({ mesh, beforeSend }: { mesh: MeshTransport | null;
   const [failure, setFailure] = useState('')
   const [busy, setBusy] = useState(false)
   const [confirm, setConfirm] = useState<Preparation>()
+  const [compressAttachments, setCompressAttachments] = useState(true)
+  const [compressing, setCompressing] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [composing, setComposing] = useState(false)
 
@@ -160,7 +163,7 @@ export function RichComposer({ mesh, beforeSend }: { mesh: MeshTransport | null;
     remove.textContent = '×'
     remove.setAttribute('aria-label', t('移除图片：{name}', { name: part.image.fileName }))
     remove.addEventListener('click', () => removeToken(token))
-    token.append(image, remove)
+    token.append(isVideo(part.image.mimeType) ? document.createTextNode(part.image.fileName + ' ') : image, remove)
     return token
   }
   function insert(parts: ComposerSegment[], target = atCaret()) {
@@ -191,6 +194,7 @@ export function RichComposer({ mesh, beforeSend }: { mesh: MeshTransport | null;
     preparing.current?.abort()
     preparing.current = null
     setConfirm(undefined)
+    setCompressing(false)
     setBusy(false)
   }
   async function prepare(files: File[], range: Range) {
@@ -202,37 +206,38 @@ export function RichComposer({ mesh, beforeSend }: { mesh: MeshTransport | null;
     try {
       const images: PreparedImage[] = []
       for (const file of files) {
-        images.push(await inspectImage(file))
+        images.push(await inspectMedia(file))
         controller.signal.throwIfAborted()
       }
-      if (images.some(image => needsCompression(image))) {
-        setConfirm({ files: images, range, controller })
-        return
-      }
-      insert(images.map(image => ({ type: 'image', presentation: 'block', image })), range)
+      setCompressAttachments(true)
+      setConfirm({ files: images, range, controller })
+      return
     } catch (error) {
       if (!controller.signal.aborted) pushToast({ type: 'error', title: error instanceof Error && !(error instanceof DOMException)
         ? message(error.message) : t('无法读取此图片。') })
     }
     if (!controller.signal.aborted) cancelPreparation()
   }
-  async function compress(preparation: Preparation) {
+  async function insertPrepared(preparation: Preparation, original = false) {
     const { signal } = preparation.controller
-    setConfirm(undefined)
+    setCompressing(true)
     try {
       const files: PreparedImage[] = []
-      for (const image of preparation.files) files.push(needsCompression(image) ? await compressImage(image, signal) : image)
+      for (const image of preparation.files) files.push(original ? image : isVideo(image.mimeType)
+        ? await compressVideo(image, signal) : await compressImage(image, signal))
       signal.throwIfAborted()
       insert(files.map(image => ({ type: 'image', presentation: 'block', image })), preparation.range)
+      cancelPreparation()
     } catch (error) {
       if (!signal.aborted) pushToast({ type: 'error', title: error instanceof Error && !(error instanceof DOMException)
         ? message(error.message) : t('无法读取此图片。') })
-    } finally { if (!signal.aborted) cancelPreparation() }
+    } finally { if (!signal.aborted) setCompressing(false) }
   }
   function paste(event: ClipboardEvent<HTMLDivElement>) {
     const items = [...event.clipboardData.items]
-    const files = items.filter(item => item.kind === 'file' && item.type.startsWith('image/')).flatMap(item => item.getAsFile() ?? [])
-    const images = files.length ? files : [...event.clipboardData.files].filter(file => file.type.startsWith('image/'))
+    const supported = (type: string) => type.startsWith('image/') || isVideo(type)
+    const files = items.filter(item => item.kind === 'file' && supported(item.type)).flatMap(item => item.getAsFile() ?? [])
+    const images = files.length ? files : [...event.clipboardData.files].filter(file => supported(file.type))
     const text = event.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n')
     if (!images.length && text && event.nativeEvent.isTrusted && event.clipboardData.types.every(type => type === 'text/plain')) return
     event.preventDefault()
@@ -317,29 +322,34 @@ export function RichComposer({ mesh, beforeSend }: { mesh: MeshTransport | null;
       <EmojiPicker disabled={!mesh || busy || submitting} rememberSelection={rememberSelection}
         insert={value => insert([typeof value === 'string' ? { type: 'text', text: value }
           : { type: 'image', presentation: 'inline', image: renameForChat(value) }])} />
-      <input ref={fileInput} hidden type="file" multiple accept="image/jpeg,image/png,image/webp,image/gif"
-        aria-label={t('选择图片')} onChange={event => {
+      <input ref={fileInput} hidden type="file" multiple accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm"
+        aria-label={t('选择图片或视频')} onChange={event => {
           const files = [...(event.currentTarget.files ?? [])]
           event.currentTarget.value = ''
           void prepare(files, atCaret())
         }} />
-      <Button type="button" size="icon" variant="ghost" aria-label={t('选择图片')} title={t('选择图片')}
+      <Button type="button" size="icon" variant="ghost" aria-label={t('选择图片或视频')} title={t('选择图片或视频')}
         disabled={!mesh || busy || submitting} onPointerDown={rememberSelection} onClick={() => fileInput.current?.click()}><ImagePlus size={18} /></Button>
       {busy && !confirm && <small role="status">{t('正在准备图片…')}</small>}
       <Button type="submit" size="icon" disabled={empty || !mesh || busy || submitting || composing}
         aria-label={t('发送消息')}><Send size={17} /></Button>
     </div>
-    {confirm && createPortal(<Dialog title={t('图片需要压缩才能插入')} onClose={cancelPreparation}>
+    {confirm && createPortal(<Dialog title={t('选择图片质量')} onClose={cancelPreparation}>
       <div className="form-stack image-confirm">
-        {confirm.files.length === 1 && <BlobImage blob={confirm.files[0].blob} alt={t('图片预览')} />}
-        {confirm.files.filter(image => needsCompression(image)).map((image, index) => <p className="image-file-name" key={index}>
-          {image.fileName} · {image.width} × {image.height} · {(image.size / 1_000_000).toFixed(2)} MB
+        {confirm.files.length === 1 && !isVideo(confirm.files[0].mimeType) && <BlobImage blob={confirm.files[0].blob} alt={t('图片预览')} />}
+        {confirm.files.map((image, index) => <p className="image-file-name" key={index}>
+          {image.fileName} · {!isVideo(image.mimeType) && <>{image.width} × {image.height} · </>}{(image.size / 1_000_000).toFixed(2)} MB
         </p>)}
-        {confirm.files.some(image => image.mimeType === 'image/gif' && needsCompression(image)) &&
-          <p className="form-note">{t('压缩会转为静态图片，GIF 动画将丢失。')}</p>}
+        {confirm.files.some(image => image.mimeType !== 'image/jpeg') &&
+          <p className="form-note">{t('使用原图可保留动画。压缩会将动图转为静态图片。')}</p>}
+        <label className="toggle-line"><span>{t('压缩附件')}</span><input type="checkbox" checked={compressAttachments} disabled={compressing}
+          onChange={event => setCompressAttachments(event.currentTarget.checked)} /></label>
+        <p className="form-note">{t('图片压缩可能降低分辨率和画质；视频压缩会重新编码，可能降低画质和音质。')}</p>
+        {compressing && <p role="status">{t('正在压缩附件…')}</p>}
         <div className="form-actions">
           <Button type="button" variant="secondary" onClick={cancelPreparation}>{t('取消')}</Button>
-          <Button type="button" onClick={() => void compress(confirm)}>{t('压缩并插入')}</Button>
+          <Button type="button" disabled={compressing} onClick={() => void insertPrepared(confirm, !compressAttachments)}>
+            {t(compressAttachments ? '压缩并插入' : '使用原图')}</Button>
         </div>
       </div>
     </Dialog>, document.body)}

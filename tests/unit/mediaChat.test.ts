@@ -70,7 +70,8 @@ function image(size = 24): PreparedImage {
   return { blob: new Blob([bytes], { type: 'image/png' }), fileName: 'sample.png', mimeType: 'image/png', width: 1, height: 1, size }
 }
 const text = (text: string): ComposerSegment => ({ type: 'text', text })
-const picture = (size = 24, presentation: 'inline' | 'block' = 'block'): ComposerSegment => ({ type: 'image', presentation, image: image(size) })
+const picture = (size = 24, presentation: 'inline' | 'block' = 'block'): Extract<ComposerSegment, { type: 'image' }> =>
+  ({ type: 'image', presentation, image: image(size) })
 
 describe('room attachments over separate channels', () => {
   const rooms: RoomChat[] = []
@@ -252,9 +253,10 @@ describe('room attachments over separate channels', () => {
     const item = { type: 'image', presentation: 'inline', image: { id, ...image(), digest: 'a'.repeat(64) } }
     expect(parseRichSegments([item, item], crypto.randomUUID())).toBeUndefined()
     expect(parseRichSegments([item], id)).toBeUndefined()
-    await expect(a.sendRich([picture(2_000_000), picture(2_000_000), picture()], 'Alice')).rejects.toThrow('4 MB')
+    const video = picture()
+    await expect(a.sendRich([{ ...video, image: { ...video.image, size: 1_024_000_000, mimeType: 'video/mp4' } }, picture()], 'Alice')).rejects.toThrow('1024 MB')
     await expect(a.sendRich([text('a'.repeat(2001)), picture()], 'Alice')).rejects.toThrow('2000')
-    await expect(a.sendRich(Array.from({ length: 5 }, () => picture()), 'Alice')).rejects.toThrow('4 张')
+    await expect(a.sendRich(Array.from({ length: 5 }, () => picture()), 'Alice')).rejects.toThrow('4 个附件')
     expect(a.list).toEqual([])
   })
 
@@ -276,8 +278,9 @@ describe('room attachments over separate channels', () => {
   })
 
   it('rejects oversized files, SVG disguised as PNG, unsafe MIME and claimed dimensions', async () => {
-    const big = new File([new Uint8Array(20_000_001)], 'large.png', { type: 'image/png' })
-    await expect(inspectImage(big)).rejects.toThrow('20 MB')
+    const big = new File([], 'large.png', { type: 'image/png' })
+    Object.defineProperty(big, 'size', { value: 128_000_001 })
+    await expect(inspectImage(big)).rejects.toThrow('128 MB')
     await expect(inspectImage(new File(['<svg xmlns="http://www.w3.org/2000/svg"/>'], 'anything.png', { type: 'image/png' }))).rejects.toThrow('JPEG')
     const id = crypto.randomUUID()
     const valid = { id, fileName: '../unsafe.svg', mimeType: 'image/png', size: 24, width: 1, height: 1, digest: 'a'.repeat(64) }
@@ -344,7 +347,7 @@ describe('local emoji and bitrate preferences', () => {
     ]
     expect(orderRecent(records).map(emojiKey)).toEqual(['u:🔥', 'c:meme', 'u:🐱'])
     expect(memeCapacity(Array.from({ length: 40 }, () => ({ size: 1 })))).toMatch('40')
-    expect(memeCapacity(Array.from({ length: 32 }, () => ({ size: 125_000 })))).toMatch('4 MB')
+    expect(memeCapacity([{ size: 128_000_000 }, { size: 128_000_000 }])).toMatch('256 MB')
     expect(memeCapacity([{ size: 128_000 }], 128_000)).toBeUndefined()
   })
 

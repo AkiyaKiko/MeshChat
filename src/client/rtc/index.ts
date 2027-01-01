@@ -7,7 +7,7 @@ import { assessQuality, connectionRoute, initialStats, isConnected, limitBitrate
 import type { PreviousSample, QualityHistory } from './diagnostics';
 import { customTurnServer } from './turn';
 import { logger } from '../state/debug';
-import type { MeshOptions, MeshSettings, PeerStats, Signal } from './types';
+import type { MeshOptions, MeshSettings, PeerGain, PeerStats, Signal } from './types';
 export * from './types';
 
 const stunServers: RTCIceServer[] = import.meta.env.DEV ? [] : [{ urls: 'stun:stun.cloudflare.com:3478' }];
@@ -50,6 +50,9 @@ export class MeshTransport {
   private peak = 0;
   private clipping = false;
   private probes = new Set<() => void>();
+  setCaptionSink(sink: ((id: string, samples: Float32Array) => void) | null) {
+    this.audio.setCaptionSink(sink);
+  }
 
   constructor(private options: MeshOptions) {
     this.settings = options.settings;
@@ -61,13 +64,30 @@ export class MeshTransport {
       logger.warn('audio', 'Noise gate unavailable');
       options.onError('噪声门无法启动，已旁路。');
     }, () => { void this.syncMicrophoneTrack().catch(error => this.report(error)); });
+    this.audio.captionSelfId = options.selfId;
     this.chat = new RoomChat(options.roomId, options.selfId, () => this.publish(), options.onError, options.onMessage);
     this.chat.shareHistory = this.settings.shareHistory;
+    this.chat.historyBudgetMB = this.settings.historyBudgetMB;
+    this.chat.historyMessageLimit = this.settings.historyMessageLimit;
+    this.chat.peerBandwidth = id => this.peers.get(id)?.stats.outgoingKbps ?? this.chat.measuredLink(id);
     this.levelTimer = window.setInterval(() => this.meter(), METER_INTERVAL_MS);
-    this.statsTimer = window.setInterval(() => {
-      for (const p of this.peers.values()) void this.measure(p, true);
-    }, 3000);
+    this.statsTimer = this.startStatsTimer();
     window.addEventListener('online', this.reconnect);
+  }
+  private startStatsTimer() {
+    return window.setInterval(() => {
+      const peers = [...this.peers.values()];
+      void Promise.all(peers.map(p => this.measure(p, true))).then(() => {
+        if (this.closed) return;
+        const connected = peers.filter(p => this.active(p) && p.pc.connectionState === 'connected');
+        for (const p of connected) if (!p.stats.outgoingKbps) this.chat.probeLink(p.id);
+        const estimates = connected.map(p => this.chat.peerBandwidth?.(p.id))
+          .filter((value): value is number => value !== undefined && Number.isFinite(value) && value > 0);
+        this.chat.localBandwidth = estimates.length ? Math.min(...estimates) : undefined;
+        this.chat.publishBandwidth();
+        this.publish();
+      });
+    }, this.settings.showNetworkRates ? this.settings.networkIntervalMs : 3000);
   }
   private active(p: Peer) { return !this.closed && this.peers.get(p.id) === p; }
   private publish() {
@@ -79,6 +99,7 @@ export class MeshTransport {
       inputLevel: this.audio.muted ? 0 : this.level, micReady: this.audio.ready, muted: this.audio.muted,
       selfSpeaking: this.audio.selfSpeaking, audio: this.audio.diagnostics,
       deafened: this.audio.deafened, relayRequests: [...this.peers.values()].filter(p => p.prompt).map(p => p.id),
+      meshKbps: this.chat.meshBandwidth,
     });
   }
   private meter() {
@@ -130,7 +151,7 @@ export class MeshTransport {
   playMessageSound() { this.audio.playMessageSound(); }
   setTyping(active: boolean) { this.chat.setTyping(active); }
   peerVolume(id: string) { return this.audio.peerVolume(id); }
-  setPeerVolume(id: string, value: number) { this.audio.setPeerVolume(id, value); }
+  setPeerVolume(id: string, value: PeerGain | undefined) { this.audio.setPeerVolume(id, value); }
   sendChat(text: string) { this.chat.send(text, this.username); }
   sendImage(image: PreparedImage, signal?: AbortSignal) { return this.chat.sendImage(image, this.username, signal); }
   sendRich(parts: readonly ComposerSegment[], signal?: AbortSignal) { return this.chat.sendRich(parts, this.username, signal); }
@@ -157,6 +178,12 @@ export class MeshTransport {
       old.turnUsername !== settings.turnUsername || old.turnPassword !== settings.turnPassword;
     this.settings = settings;
     this.chat.shareHistory = settings.shareHistory;
+    this.chat.historyBudgetMB = settings.historyBudgetMB;
+    this.chat.historyMessageLimit = settings.historyMessageLimit;
+    if (old.showNetworkRates !== settings.showNetworkRates || old.networkIntervalMs !== settings.networkIntervalMs) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = this.startStatsTimer();
+    }
     const bitrateChanged = old.bitrateMode !== settings.bitrateMode || old.maxBitrateKbps !== settings.maxBitrateKbps;
     const bitrateUpdate = bitrateChanged ? Promise.all([...this.peers.values()].map(peer => this.applyBitrate(peer))) : undefined;
     if (relayChanged || old.relayPolicy !== settings.relayPolicy) {

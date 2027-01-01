@@ -1,7 +1,7 @@
-import { imageLimits, parseAttachment, type PreparedImage } from './imageFiles'
+import { mediaLimit, videoLimit, parseAttachment, type PreparedImage } from './imageFiles'
 import type { ChatMessage, ChatSegment, ImagePresentation } from './types'
 
-export const chatLimits = { text: 2000, attachments: 4, attachmentBytes: 4_000_000, segments: 9 } as const
+export const chatLimits = { text: 2000, attachments: 4, attachmentBytes: videoLimit, segments: 9 } as const
 export type ComposerSegment = { type: 'text'; text: string } | {
   type: 'image'; presentation: ImagePresentation; image: PreparedImage
 }
@@ -19,7 +19,7 @@ export function validSegments(segments: readonly (ComposerSegment | ChatSegment)
     else {
       images++
       bytes += segment.image.size
-      if (segment.image.size < 1 || segment.image.size > imageLimits.send) return false
+      if (segment.image.size < 1 || segment.image.size > mediaLimit(segment.image.mimeType)) return false
     }
   }
   return segments.length <= chatLimits.segments && text <= chatLimits.text

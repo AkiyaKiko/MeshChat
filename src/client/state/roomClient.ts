@@ -5,6 +5,7 @@ import { logger } from './debug'
 import { MeshTransport } from '../rtc'
 import { emptySnapshot, type ChatMessage, type MeshSettings, type MeshSnapshot } from '../rtc/types'
 import { readActiveRoom, readMembership, readSettings, saveActiveRoom, saveMembership, saveSettings } from './preferences'
+import { captionPush, runningCaptionsConfig, setCaptionNames, startCaptions, stopCaptions } from './captions'
 import {
   admissionSchema, ApiError, parseRoomId, reconnectSchema, request, roomResponse,
   socketMessage, type Admission, type Member, type Membership, type RoomInfo,
@@ -35,6 +36,7 @@ interface ClientState {
   mesh: MeshTransport | null
   media: MeshSnapshot
   settings: MeshSettings
+  captionsEnabled: boolean
 }
 
 interface Connection {
@@ -56,6 +58,7 @@ export interface IncomingMessage {
 const expiredMessage = '房间成员凭证已失效，请重新加入。'
 const disconnected = {
   room: null, members: [], selfId: null, status: 'idle' as const, mesh: null, media: emptySnapshot,
+  captionsEnabled: false,
 }
 
 function messageOf(cause: unknown) {
@@ -257,7 +260,9 @@ export class RoomClient {
       })
       this.store.setState({
         room, members: [self], selfId: self.participantId, mesh, status: 'connecting', media: emptySnapshot, departedRoomId: null,
+        captionsEnabled: false,
       })
+      this.syncCaptions()
       this.openSocket(current, ticket)
       saveMembership(room.id, membership)
       saveActiveRoom(room.id)
@@ -306,6 +311,7 @@ export class RoomClient {
           this.store.setState({
             room: message.room, members: message.participants, selfId: message.selfId, status: 'connected',
           })
+          this.syncCaptions()
           if (status !== 'connected') logger.info('room', 'Signaling connected', { members: message.participants.length })
           const peers = message.participants.filter(member => member.participantId !== message.selfId)
           const priorConnections = new Map(members.map(member => [member.participantId, member.connectionId]))
@@ -379,6 +385,7 @@ export class RoomClient {
       socket.close()
     }
     this.store.getState().mesh?.close(withLeaveSound)
+    stopCaptions()
     this.store.setState(membershipEnded ? { ...disconnected, departedRoomId: current.id } : disconnected)
     this.query.removeQueries({ queryKey: ['room', current.id] })
   }
@@ -452,5 +459,28 @@ export class RoomClient {
     saveSettings(settings)
     try { await this.store.getState().mesh?.setSettings(settings) }
     catch (cause) { this.report(cause); throw cause }
+    this.syncCaptions()
+  }
+
+  setCaptionsEnabled = (captionsEnabled: boolean) => {
+    const state = this.store.getState()
+    if (!state.mesh || state.captionsEnabled === captionsEnabled) return
+    this.store.setState({ captionsEnabled })
+    this.syncCaptions()
+  }
+
+  private syncCaptions() {
+    const { mesh, members, room, settings, captionsEnabled } = this.store.getState()
+    if (!mesh || !room || !captionsEnabled) {
+      mesh?.setCaptionSink(null)
+      stopCaptions()
+      return
+    }
+    mesh.setCaptionSink(captionPush)
+    setCaptionNames(new Map(members.map(member => [member.participantId, member.username])))
+    const running = runningCaptionsConfig()
+    if (!running || running.roomId !== room.id || running.lang !== settings.asrLang || running.threads !== settings.asrThreads) {
+      startCaptions(room.id, settings.asrLang, settings.asrThreads)
+    }
   }
 }

@@ -1,6 +1,6 @@
 import type { ChatMessage, ChatSegment, ImageAttachment, ImageTransferIssue } from './types';
-import { RoomFiles, fileTransferLimits } from './fileTransfer';
-import { imageDigest, imageLimits, messageIdPattern as UUID, needsCompression, parseAttachment, validateReceivedImage, type PreparedImage } from './imageFiles';
+import { RoomFiles, releaseReceivedFile, transferDuration } from './fileTransfer';
+import { imageDigest, imageLimits, originalImageLimits, mediaLimit, messageIdPattern as UUID, parseAttachment, validateReceivedImage, type PreparedImage } from './imageFiles';
 import { attachments, chatLimits, parseRichSegments, segmentText, validSegments, type ComposerSegment } from './chatSegments';
 
 const encoder = new TextEncoder();
@@ -55,6 +55,11 @@ interface ChatPeer {
   queuedBytes: number;
   offers: Map<string, 'history' | 'live'>;
   historyBudget: number;
+  historyBytesOffered: number;
+  historyWait?: number;
+  bandwidth?: { kbps: number; at: number };
+  probe?: { token: string; at: number; kbps?: number };
+  incomingProbe?: { token: string; at: number; next: number };
   history?: { messages: HistoryEntry[]; bytes: number; timer: number };
 }
 
@@ -72,7 +77,7 @@ export class RoomChat {
   private imageBytes = 0;
   private downloads = new Map<string, Download>();
   private deliveries = new Map<string, Map<string, Delivery>>();
-  private historyImageBudget: number = imageLimits.send;
+  private historyReceived = 0;
   private closed = false;
   private files = new RoomFiles({
     changed: () => this.startDownloads(),
@@ -80,6 +85,42 @@ export class RoomChat {
     received: (peer, id, blob, issue) => this.receivedImage(peer, id, blob, issue),
   });
   shareHistory = true;
+  historyBudgetMB = -1;
+  historyMessageLimit = HISTORY_LIMIT;
+  localBandwidth?: number;
+  peerBandwidth?: (id: string) => number | undefined;
+
+  get meshBandwidth() {
+    const values = [...this.peers.values()].map(peer => peer.bandwidth)
+      .filter(value => value && Date.now() - value.at < 30_000).map(value => value!.kbps);
+    if (this.localBandwidth !== undefined) values.push(this.localBandwidth);
+    return values.length ? Math.min(...values) : undefined;
+  }
+
+  publishBandwidth() {
+    for (const peer of this.peers.values()) this.enqueue(peer, { type: 'chat.bandwidth', kbps: this.localBandwidth ?? null });
+  }
+  probeLink(id: string) {
+    const peer = this.peers.get(id);
+    if (!peer || !this.ready(id) || peer.channel.bufferedAmount > 16_384 || (peer.probe && Date.now() - peer.probe.at < 20_000)) return;
+    const token = crypto.randomUUID();
+    peer.probe = { token, at: Date.now(), kbps: peer.probe?.kbps };
+    for (let index = 0; index < 4; index++) {
+      if (!this.enqueue(peer, { type: 'chat.probe', token, index, payload: '0'.repeat(8192) })) break;
+    }
+  }
+  measuredLink(id: string) {
+    const probe = this.peers.get(id)?.probe;
+    return probe && Date.now() - probe.at < 45_000 ? probe.kbps : undefined;
+  }
+
+  private historyBudget(id?: string) {
+    if (this.historyBudgetMB >= 0) return this.historyBudgetMB * 1_000_000;
+    const link = id ? this.peerBandwidth?.(id) : undefined;
+    const room = this.meshBandwidth;
+    const measured = link === undefined ? room : Math.min(link, room ?? link);
+    return measured === undefined ? imageLimits.send : Math.round(Math.max(0.25, Math.min(128, measured * 0.003)) * 1_000_000);
+  }
 
   constructor(private roomId: string, private selfId: string, private changed: () => void,
     private report: (message: string) => void, private incoming?: (message: ChatMessage) => void) {}
@@ -132,7 +173,8 @@ export class RoomChat {
   }
 
   async sendImage({ blob, ...metadata }: PreparedImage, username: string, signal?: AbortSignal) {
-    if (needsCompression({ blob, ...metadata }) || metadata.size !== blob.size) throw new Error('发送的图片不能超过 2 MB 或 2560 像素。');
+    if (metadata.size > mediaLimit(metadata.mimeType) || Math.max(metadata.width, metadata.height) > originalImageLimits.side ||
+      metadata.size !== blob.size) throw new Error('附件超过大小限制。');
     const id = crypto.randomUUID();
     const image = parseAttachment({ ...metadata, id, digest: await imageDigest(blob) }, id);
     signal?.throwIfAborted();
@@ -142,7 +184,7 @@ export class RoomChat {
   }
 
   async sendRich(parts: readonly ComposerSegment[], username: string, signal?: AbortSignal) {
-    if (!validSegments(parts)) throw new Error('每条消息最多 2000 个字符、4 张图片，图片合计最多 4 MB。');
+    if (!validSegments(parts)) throw new Error('每条消息最多 2000 个字符、4 个附件，附件合计最多 1024 MB。');
     if (!parts.some(part => part.type === 'image')) { this.send(segmentText(parts), username); return; }
     const id = crypto.randomUUID();
     const blobs = new Map<string, Blob>();
@@ -185,7 +227,7 @@ export class RoomChat {
       for (const id of blobs.keys()) {
         if (sent) this.offer(peer, id, 'live');
         this.deliveries.get(id)!.set(peerId, { progress: 0, requested: false, issue: sent ? undefined : 'busy',
-          timer: sent ? setTimeout(() => this.markDelivery(peerId, id, 0, 'timeout'), fileTransferLimits.duration) : undefined });
+          timer: sent ? setTimeout(() => this.markDelivery(peerId, id, 0, 'timeout'), transferDuration(blobs.get(id)!.size)) : undefined });
       }
     }
     for (const id of blobs.keys()) this.updateDelivery(id);
@@ -202,10 +244,14 @@ export class RoomChat {
     if (!blob) return;
     this.imageBytes -= blob.size;
     this.images.delete(id);
+    releaseReceivedFile(blob);
   }
 
   private cacheImage(id: string, blob: Blob) {
-    while (this.imageBytes + blob.size > MAX_IMAGE_CACHE && this.images.size) {
+    const message = this.messages.get(this.imageOwners.get(id) ?? '');
+    const budget = blob.size > MAX_IMAGE_CACHE || (message && attachments(message).reduce((bytes, image) => bytes + image.size, 0) > MAX_IMAGE_CACHE) || [...this.images.values()].some(value => value.size > MAX_IMAGE_CACHE)
+      ? chatLimits.attachmentBytes : Math.max(MAX_IMAGE_CACHE, this.historyBudget());
+    while (this.imageBytes + blob.size > budget && this.images.size) {
       const oldest = this.images.keys().next().value!;
       this.dropImage(oldest);
       this.setImageTransfer(oldest, { state: 'unavailable' }, false);
@@ -236,7 +282,7 @@ export class RoomChat {
         this.dropDownload(image.id);
         if (!this.images.has(image.id)) this.failImage(image.id, download?.liveSource, 'timeout');
         this.startDownloads();
-      }, fileTransferLimits.duration) };
+      }, transferDuration(image.size)) };
       this.downloads.set(image.id, download);
       this.setImageTransfer(image.id, { state: 'receiving', progress: 0 });
     }
@@ -251,7 +297,7 @@ export class RoomChat {
       if (download.current) continue;
       for (const peerId of download.sources) {
         const historical = peerId !== download.liveSource;
-        if (historical && download.image.size > this.historyImageBudget) {
+        if (historical && this.historyReceived + download.image.size > this.historyBudget()) {
           download.sources.delete(peerId);
           continue;
         }
@@ -260,7 +306,7 @@ export class RoomChat {
         download.current = peerId;
         download.sources.delete(peerId);
         if (this.enqueue(peer, { type: 'chat.file.request', messageId: id })) {
-          if (historical) this.historyImageBudget -= download.image.size;
+          if (historical) this.historyReceived += download.image.size;
         } else this.files.receiveFailed(peerId, id, 'busy');
         break;
       }
@@ -281,7 +327,7 @@ export class RoomChat {
 
   private receivedImage(peerId: string, id: string, blob?: Blob, issue?: ImageTransferIssue) {
     const download = this.downloads.get(id);
-    if (this.closed || !download || download.current !== peerId) return;
+    if (this.closed || !download || download.current !== peerId) { if (blob) releaseReceivedFile(blob); return; }
     download.current = undefined;
     const peer = this.peers.get(peerId);
     if (blob) {
@@ -432,6 +478,7 @@ export class RoomChat {
       if (bytes + size > HISTORY_BYTES - 512) break;
       bytes += size;
       if (this.enqueue(peer, frame)) {
+        peer.historyBytesOffered += peer.historyBudget - budget;
         peer.historyBudget = budget;
         for (const image of offered) this.offer(peer, image.id, 'history');
       }
@@ -444,6 +491,33 @@ export class RoomChat {
     try { frame = JSON.parse(data); } catch { return; }
     if (!frame || frame.roomId !== this.roomId) return;
     switch (frame.type) {
+      case 'chat.probe': {
+        if (!UUID.test(typeof frame.token === 'string' ? frame.token : '') || typeof frame.payload !== 'string' || frame.payload.length !== 8192) return;
+        const now = performance.now();
+        if (frame.index === 0) { peer.incomingProbe = { token: frame.token, at: now, next: 1 }; break; }
+        const probe = peer.incomingProbe;
+        if (!probe || frame.token !== probe.token || frame.index !== probe.next) return;
+        if (++probe.next === 4) {
+          peer.incomingProbe = undefined;
+          this.enqueue(peer, { type: 'chat.probe.result', token: probe.token, ms: Math.max(1, now - probe.at) });
+        }
+        break;
+      }
+      case 'chat.probe.result': {
+        const probe = peer.probe;
+        if (!probe || probe.token !== frame.token || Date.now() - probe.at > 5000 ||
+          typeof frame.ms !== 'number' || !Number.isFinite(frame.ms) || frame.ms < 1 || frame.ms > 5000) return;
+        probe.kbps = Math.round(3 * 8192 * 8 / frame.ms);
+        break;
+      }
+      case 'chat.bandwidth': {
+        const value = frame.kbps;
+        if (value === null) peer.bandwidth = undefined;
+        else if (typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 100_000_000) peer.bandwidth = { kbps: value, at: Date.now() };
+        else return;
+        this.changed();
+        break;
+      }
       case 'chat.message': {
         const m = parseMessage(frame.message, this.roomId);
         if (!m || m.senderId !== id) return;
@@ -512,7 +586,24 @@ export class RoomChat {
       case 'chat.history.request': {
         if (frame.requesterId !== id || !Number.isInteger(frame.limit) || frame.limit < 1) return;
         const before = Number.isSafeInteger(frame.before) ? frame.before : undefined;
-        this.sendHistory(peer, Math.min(frame.limit, HISTORY_LIMIT), before);
+        const limit = Math.min(frame.limit, this.historyMessageLimit);
+        if (!limit) {
+          this.enqueue(peer, { type: 'chat.history.batch', senderId: this.selfId, messages: [], hasMore: false });
+          break;
+        }
+        if (before === undefined && this.peerBandwidth && this.historyBudgetMB === -1 && this.peerBandwidth(id) === undefined) {
+          if (peer.historyWait !== undefined) return;
+          this.probeLink(id);
+          peer.historyWait = window.setTimeout(() => {
+            peer.historyWait = undefined;
+            if (this.peers.get(id) !== peer) return;
+            peer.historyBudget = Math.max(0, this.historyBudget(id) - peer.historyBytesOffered);
+            this.sendHistory(peer, limit, before);
+          }, 1200);
+        } else {
+          if (before === undefined) peer.historyBudget = Math.max(0, this.historyBudget(id) - peer.historyBytesOffered);
+          this.sendHistory(peer, limit, before);
+        }
         break;
       }
       case 'chat.history.batch': {
@@ -538,7 +629,7 @@ export class RoomChat {
   }
   bind(id: string, channel: RTCDataChannel) {
     if (channel.label !== 'meshchat-chat' || this.peers.has(id)) { channel.close(); return; }
-    const peer: ChatPeer = { channel, queue: [], queuedBytes: 0, offers: new Map(), historyBudget: imageLimits.send };
+    const peer: ChatPeer = { channel, queue: [], queuedBytes: 0, offers: new Map(), historyBudget: this.historyBudget(id), historyBytesOffered: 0 };
     this.peers.set(id, peer);
     channel.bufferedAmountLowThreshold = 16 * 1024;
     channel.onbufferedamountlow = () => this.flush(peer);
@@ -567,6 +658,7 @@ export class RoomChat {
     }
     for (const messageId of this.deliveries.keys()) this.markDelivery(id, messageId, 0, 'closed');
     this.clearTyping(id);
+    clearTimeout(peer.historyWait);
     this.finish(id, peer);
     peer.channel.onopen = peer.channel.onmessage = peer.channel.onclose = peer.channel.onbufferedamountlow = null;
     peer.channel.close();
@@ -579,7 +671,7 @@ export class RoomChat {
     this.files.close();
     for (const id of this.downloads.keys()) this.dropDownload(id);
     for (const id of this.deliveries.keys()) this.clearDeliveries(id);
-    this.images.clear();
+    for (const id of this.images.keys()) this.dropImage(id);
     this.imageOwners.clear();
     this.liveReceipts.clear();
     this.imageBytes = 0;

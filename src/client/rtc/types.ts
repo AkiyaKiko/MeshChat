@@ -12,6 +12,8 @@ export function normalizeBitrate(value: unknown) {
     ? Math.max(bitrateRange.min, Math.min(bitrateRange.max, Math.round(value))) : bitrateRange.initial;
 }
 export type NoiseGateMode = 'off' | 'auto' | 'manual';
+export type AsrLang = 'auto' | 'zh-Hans' | 'zh-Hant' | 'en' | 'ja';
+export type AsrThreads = 'single' | 'multi';
 export type GateDiagnostics = { level: number; threshold: number; floor?: number; open: boolean; calibrating: boolean };
 export type AudioProcessingIssue = 'worklet-unsupported' | 'sample-rate' | 'wasm' | 'model' | 'worklet' |
   'initialization' | 'native-ns' | 'capture' | 'runtime' | 'buffer' | 'output';
@@ -32,11 +34,16 @@ export interface AudioDiagnostics {
   gate?: GateDiagnostics;
 }
 
+export type GainMode = 'auto' | 'manual';
+export type PeerGain = number | 'auto';
+
 export interface MeshSettings {
   inputDevice: string;
   outputDevice: string;
   inputVolume: number;
   outputVolume: number;
+  inputGainMode: GainMode;
+  outputGainMode: GainMode;
   echoCancellation: boolean;
   noiseSuppression: boolean;
   autoGainControl: boolean;
@@ -57,10 +64,17 @@ export interface MeshSettings {
   turnUsername: string;
   turnPassword: string;
   shareHistory: boolean;
+  historyBudgetMB: number;
+  historyMessageLimit: number;
+  showNetworkRates: boolean;
+  networkIntervalMs: number;
+  asrLang: AsrLang;
+  asrThreads: AsrThreads;
 }
 
 export const defaultSettings: MeshSettings = {
   inputDevice: '', outputDevice: '', inputVolume: 1, outputVolume: 1,
+  inputGainMode: 'manual', outputGainMode: 'manual',
   echoCancellation: true, noiseSuppression: true, autoGainControl: true,
   pushToTalk: false, membershipSounds: true, bitrateMode: 'adaptive', maxBitrateKbps: bitrateRange.initial,
   audioProcessingMode: 'standard',
@@ -68,7 +82,9 @@ export const defaultSettings: MeshSettings = {
   messageSoundEnabled: true, inAppNotificationsEnabled: true,
   desktopNotificationsEnabled: false, silentDesktopNotifications: true,
   relayPolicy: 'ask', turnUrl: '',
-  turnUsername: '', turnPassword: '', shareHistory: true,
+  turnUsername: '', turnPassword: '', shareHistory: true, historyBudgetMB: -1, historyMessageLimit: 100,
+  showNetworkRates: true, networkIntervalMs: 3000,
+  asrLang: 'zh-Hans', asrThreads: 'single',
 };
 
 export interface ChatMessage {
@@ -90,7 +106,7 @@ export interface ChatMessage {
 export interface ImageAttachment {
   id: string;
   fileName: string;
-  mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif';
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif' | 'video/mp4' | 'video/webm';
   size: number;
   width: number;
   height: number;
@@ -113,6 +129,8 @@ export interface PeerStats {
   bitrateKbps?: number;
   bitrateLimitKbps?: number;
   outgoingKbps?: number;
+  uploadKbps?: number;
+  downloadKbps?: number;
   bytesSent?: number;
   bytesReceived?: number;
   localType?: string;
@@ -136,6 +154,7 @@ export interface MeshSnapshot {
   micReady: boolean;
   relayRequests: string[];
   syncing: boolean;
+  meshKbps?: number;
 }
 
 export const emptySnapshot: MeshSnapshot = {

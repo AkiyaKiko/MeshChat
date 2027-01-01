@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react'
 
-export const settingsTabs = ['audio', 'network', 'notifications', 'privacy', 'debug'] as const
+export const settingsTabs = ['audio', 'captions', 'network', 'notifications', 'privacy', 'debug'] as const
 export type SettingsTab = typeof settingsTabs[number]
 
 export function settingsTab(path: string): SettingsTab | undefined {

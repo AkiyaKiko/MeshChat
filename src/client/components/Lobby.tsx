@@ -2,11 +2,11 @@ import { useI18n } from "../i18n";
 import { AudioLines, Cable, ChevronRight, Headphones, Link2, LogIn, Plus, Settings2, ShieldCheck, SlidersHorizontal, Waypoints } from "lucide-react";
 import { useState } from "react";
 import { Button } from "./ui/Button";
-import { MeshArt } from "./MeshArt";
-import type { MeshSettings } from "../rtc/types";
+import type { MeshSettings, PeerStats } from "../rtc/types";
 import { policyName } from "./connectionLabels";
 import type { SettingsTab } from "../state/navigation";
 import type { RoomInfo } from "../state/protocol";
+import { formatNetworkRate } from "../rtc/diagnostics";
 import { RecentRooms } from "./RecentRooms";
 
 type Props = {
@@ -19,18 +19,15 @@ export function Lobby({ settings, recentRoom, checkRoom, onCreate, onJoin, onSet
   const { t } = useI18n();
   const [invite, setInvite] = useState("");
   return <main className="main lobby">
-    <header className="page-heading"><div className="heading-line"><span className="heading-rule" /><span>{t("房间工作台")}</span></div>
-      <h1>{t("语音大厅")}<span className="heading-period">.</span></h1><p>{t("创建或加入一个临时房间，和朋友实时语音、文字聊天。")}</p></header>
+    <header className="page-heading"><h1>{t("语音大厅")}<span className="heading-period">.</span></h1></header>
     <section className="action-grid" aria-label={t("房间入口")}>
       <article className="create-card">
-        <div className="art-grid" aria-hidden="true" /><MeshArt />
-        <div className="create-content"><span className="tile-icon dark-tile"><AudioLines /></span><h2>{t("创建语音房间")}</h2>
-          <p>{t("设置房间名称，通过链接邀请朋友。")}<br />{t("每个房间最多容纳 20 人。")}</p>
-          <Button variant="lime" onClick={onCreate}><Plus size={18} />{t("创建房间")}</Button></div>
-        <span aria-hidden="true" className="art-cross" />
+        <h2><AudioLines size={18} />{t("创建语音房间")}</h2>
+        <p>{t("每个房间最多容纳 20 人。")}</p>
+        <Button onClick={onCreate}><Plus size={18} />{t("创建房间")}</Button>
       </article>
-      <article className="join-card"><span className="tile-icon"><Link2 /></span>
-        <h2>{t("加入已有房间")}</h2><p>{t("输入朋友分享的邀请链接或房间 ID。")}</p>
+      <article className="join-card">
+        <h2><Link2 size={18} />{t("加入已有房间")}</h2><p>{t("输入朋友分享的邀请链接或房间 ID。")}</p>
         <form onSubmit={e => { e.preventDefault(); onJoin(invite.trim()); }}>
           <div className="link-input"><Link2 size={17} /><input aria-label={t("邀请链接或房间 ID")} placeholder={t("粘贴邀请链接或房间 ID")} value={invite} onChange={e => setInvite(e.target.value)} required maxLength={600} /></div>
           <Button variant="secondary"><LogIn size={17} />{t("加入房间")}</Button>
@@ -50,6 +47,14 @@ export function Lobby({ settings, recentRoom, checkRoom, onCreate, onJoin, onSet
   </main>;
 }
 
-export function Footer() {
-  return <footer className="footer"><span><Cable size={15} /> MeshChat</span><span>WebRTC <i /> Cloudflare Workers</span></footer>;
+export function Footer({ peers }: { peers?: Record<string, PeerStats> }) {
+  const { t, language } = useI18n();
+  const sum = (key: 'uploadKbps' | 'downloadKbps') => {
+    const rates = Object.values(peers ?? {}).flatMap(peer => peer.connectionState === 'connected' && peer[key] !== undefined ? [peer[key]] : []);
+    return rates.length ? rates.reduce((a, b) => a + b, 0) : undefined;
+  };
+  return <footer className="footer"><span><Cable size={15} /> MeshChat</span>
+    {peers && <span className="footer-network">{t('上行')} {formatNetworkRate(sum('uploadKbps'), language)}
+      <i /> {t('下行')} {formatNetworkRate(sum('downloadKbps'), language)}</span>}
+    <span>WebRTC <i /> Cloudflare Workers</span></footer>;
 }

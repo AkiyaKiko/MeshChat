@@ -38,12 +38,18 @@ export function saveMembership(roomId: string, membership: Membership | null) {
   } catch { /* The in-memory credential still works. */ }
 }
 
-const volume = z.number().check(z.minimum(0), z.maximum(2))
+const volume = z.catch(z.number().check(z.minimum(0), z.maximum(3)), 1)
 const persistedSettings = z.partial(z.object({
   inputDevice: z.string(), outputDevice: z.string(),
   inputVolume: volume, outputVolume: volume,
+  inputGainMode: z.catch(z.enum(['manual', 'auto']), 'manual'),
+  outputGainMode: z.catch(z.enum(['manual', 'auto']), 'manual'),
   echoCancellation: z.boolean(), noiseSuppression: z.boolean(), autoGainControl: z.boolean(),
   pushToTalk: z.boolean(), membershipSounds: z.boolean(), shareHistory: z.boolean(),
+  historyBudgetMB: z.catch(z.int().check(z.minimum(-1), z.maximum(1024)), -1),
+  historyMessageLimit: z.catch(z.int().check(z.minimum(0), z.maximum(100)), 100),
+  showNetworkRates: z.catch(z.boolean(), true),
+  networkIntervalMs: z.catch(z.int().check(z.minimum(500), z.maximum(30000)), 3000),
   audioProcessingMode: z.catch(z.enum(['standard', 'enhanced']), 'standard'),
   noiseGateMode: z.catch(z.enum(['off', 'auto', 'manual']), 'off'),
   noiseGateThresholdDbfs: z.catch(z.int().check(z.minimum(-60), z.maximum(-25)), -48),
@@ -53,6 +59,8 @@ const persistedSettings = z.partial(z.object({
   bitrateMode: z.catch(z.enum(['adaptive', 'manual']), 'adaptive'),
   maxBitrateKbps: z.transform(normalizeBitrate),
   relayPolicy: z.enum(['direct', 'ask', 'auto']),
+  asrLang: z.catch(z.enum(['auto', 'zh-Hans', 'zh-Hant', 'en', 'ja']), 'zh-Hans'),
+  asrThreads: z.catch(z.enum(['single', 'multi']), 'single'),
 }))
 
 const legacyRates = { economy: 16, standard: 24, clear: 32, high: 48 } as const

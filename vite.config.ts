@@ -1,4 +1,6 @@
 import { fileURLToPath } from "node:url";
+import { createReadStream } from "node:fs";
+import { stat } from "node:fs/promises";
 import { defineConfig, normalizePath, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { cloudflare } from "@cloudflare/vite-plugin";
@@ -43,8 +45,31 @@ function zodAnnotationComments(): Plugin {
 	};
 }
 
+function compressedCaptionAssets(): Plugin {
+	return {
+		name: "meshchat-caption-model-bytes",
+		configureServer(server) {
+			server.middlewares.use((request, response, next) => {
+				if (request.method !== "GET") return next();
+				const file = /^\/tinyasr\/(zh\.tzf\.gz|en-ru-uk\.tzf\.gz|ja\.tzf\.gz|tinylid\.bin\.gz)\.bin(?:\?.*)?$/.exec(request.url ?? "")?.[1];
+				if (!file) return next();
+				// Vite normally sets Content-Encoding for .gz, which would inflate the cached download.
+				const source = new URL("./public/tinyasr/" + file, import.meta.url);
+				void stat(source).then(info => {
+					const stream = createReadStream(source);
+					stream.on("error", error => response.destroy(error));
+					response.on("close", () => stream.destroy());
+					response.setHeader("Content-Type", "application/octet-stream");
+					response.setHeader("Content-Length", info.size);
+					stream.pipe(response);
+				}).catch(() => { response.statusCode = 404; response.end(); });
+			});
+		},
+	};
+}
+
 export default defineConfig({
-	plugins: [rnnoiseWorklet(), zodAnnotationComments(), react(), cloudflare(), VitePWA({
+	plugins: [compressedCaptionAssets(), rnnoiseWorklet(), zodAnnotationComments(), react(), cloudflare(), VitePWA({
 		outDir: "dist/client",
 		manifest: false,
 		injectRegister: null,
@@ -67,6 +92,11 @@ export default defineConfig({
 	server: {
 		port: 5173,
 		strictPort: true,
+		// Cross-origin isolation unlocks the threaded TinyASR build (SharedArrayBuffer helpers).
+		headers: {
+			"Cross-Origin-Opener-Policy": "same-origin",
+			"Cross-Origin-Embedder-Policy": "require-corp",
+		},
 		fs: { deny: [".env", ".env.*", ".dev.vars*", "*.{crt,pem}", "**/.git/**", "**/.wrangler/**"] },
 	},
 });

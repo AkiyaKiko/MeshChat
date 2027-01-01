@@ -8,6 +8,7 @@ import { MemeEditor, type MemeSource } from './MemeEditor'
 import { Button } from './ui/Button'
 import { IconAction } from './ui/IconAction'
 import { Dialog } from './Dialog'
+import { isVideo } from '../rtc/imageFiles'
 
 function SaveImage({ blob, name }: { blob: Blob; name: string }) {
   const { t } = useI18n()
@@ -19,7 +20,18 @@ function SaveImage({ blob, name }: { blob: Blob; name: string }) {
     link.href = url
     return () => { link.removeAttribute('href'); URL.revokeObjectURL(url) }
   }, [blob])
-  return <a className="button btn-secondary" ref={ref} download={name}><Download size={16} />{t('保存图片')}</a>
+  return <a className="button btn-secondary" ref={ref} download={name}><Download size={16} />{t(isVideo(blob.type) ? '保存视频' : '保存图片')}</a>
+}
+
+function Video({ blob }: { blob: Blob }) {
+  const ref = useRef<HTMLVideoElement>(null)
+  useEffect(() => {
+    const video = ref.current!
+    const url = URL.createObjectURL(blob)
+    video.src = url
+    return () => { video.removeAttribute('src'); video.load(); URL.revokeObjectURL(url) }
+  }, [blob])
+  return <video className="chat-video" ref={ref} controls preload="metadata" playsInline />
 }
 
 export function ChatImage({ image, username, status, blob, presentation = 'block', canSaveMeme }: {
@@ -36,8 +48,10 @@ export function ChatImage({ image, username, status, blob, presentation = 'block
   const issues = { closed: '文件通道已关闭。', timeout: '图片传输超时。', invalid: '图片校验失败或文件已从缓存移除。', busy: '文件传输队列已满。' } as const
   const alt = t('来自 {name} 的图片', { name: username })
   const save = () => { if (blob) setMeme({ blob, fileName: image.fileName }) }
+  const video = isVideo(image.mimeType)
   return <span className={'chat-image chat-image-' + presentation}>
-    {blob && <span className="image-actions">
+    {blob && video && <span className="chat-video-file"><Video blob={blob} /><SaveImage blob={blob} name={image.fileName} /></span>}
+    {blob && !video && <span className="image-actions">
       <button className="image-preview" type="button" aria-label={t('预览图片：{name}', { name: image.fileName })} onClick={() => setExpanded(true)}>
         <BlobImage blob={blob} alt={alt} width={image.width} height={image.height} loading="lazy" />
       </button>
